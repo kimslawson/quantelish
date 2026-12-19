@@ -9,6 +9,7 @@
 
 import { clamp, toCss } from './colour.js';
 import { PIGMENT, DIGITAL } from './pigment.js';
+import { gpu, GpuSmudge } from './gpu.js';
 
 const TIP = 128;
 
@@ -119,6 +120,7 @@ export class Surface {
   constructor(container, w, h, opts = {}) {
     this.w = Math.round(w); this.h = Math.round(h);
     this.history = opts.history !== false;
+    this.useGpu = !!opts.gpu; // smudge on the graphics chip where there is one
     this.budget = opts.budget || 160e6; // bytes of undo data; the oldest steps go when it's full
     this.base = mkCanvas(this.w, this.h);
     this.stroke = mkCanvas(this.w, this.h);
@@ -254,7 +256,9 @@ export class Surface {
       this.load = new Float64Array(PIGMENT.n);
       PIGMENT.to(brush.colour.r, brush.colour.g, brush.colour.b, this.load);
     }
-    if (this.pig || brush.tool === 'smudge') this.openPixels();
+    const g = this.useGpu && brush.tool === 'smudge' && gpu();
+    this.chip = g ? (this.gpuSmudge?.g === g ? this.gpuSmudge : (this.gpuSmudge = new GpuSmudge(g, this))) : null;
+    if (this.pig || (brush.tool === 'smudge' && !this.chip)) this.openPixels();
   }
 
   beginStroke(brush, p) {
@@ -317,7 +321,7 @@ export class Surface {
         break;
       case 'smudge':
         d = this.smD;
-        this.smudgeDab(p, a);
+        if (this.chip) this.chip.dab(p, a * b.opacity); else this.smudgeDab(p, a);
         break;
       case 'restore': {
         const m = this.mask.getContext('2d');
@@ -369,7 +373,8 @@ export class Surface {
     const r = this.b && this.clip(this.dirty);
     if (!r) return;
     this.dirty = [Infinity, Infinity, -Infinity, -Infinity];
-    if (this.pig) this.mixCoverage(r);
+    if (this.chip) this.chip.show(r);
+    else if (this.pig) this.mixCoverage(r);
     else if (this.b.tool === 'smudge') {
       this.ensure(r); // the rectangle's margin may touch tiles no dab has read yet
       for (const c of this.cells.values()) if (c.changed) this.writeCell(c);
@@ -412,6 +417,7 @@ export class Surface {
   // coverage), lays some down at each dab and picks some up.
   startSmudge(p) {
     const D = (this.smD = Math.max(2, Math.round(this.b.size)));
+    if (this.chip) { this.chip.start(p, { size: D, soft: Math.max(0.5, this.b.softness), pigment: !!this.b.pigment, smear: SMEAR, pickup: PICKUP }); return; }
     this.space = this.b.pigment ? PIGMENT : DIGITAL;
     this.cells = new Map();
     const n = this.space.n, soft = Math.max(0.5, this.b.softness);
@@ -566,7 +572,7 @@ export class Surface {
     if (this.layered) this.clearStroke();
     if (this.pig && r) this.cov.clearRect(r.x, r.y, r.w, r.h);
     cancelAnimationFrame(this.raf); this.raf = 0;
-    this.b = this.carry = this.carryA = this.cells = null;
+    this.b = this.carry = this.carryA = this.cells = this.chip = null;
   }
 
   endStroke() {
@@ -574,6 +580,7 @@ export class Surface {
     if (!b) return;
     const r = this.clip(this.bbox);
     this.flush();
+    if (this.chip && !this.chip.end()) { this.cancelStroke(); this.useGpu = false; return; } // carry on without it
     if (this.layered && r) {
       if (b.tool === 'restore') this.commitRestore(r);
       else if (b.tool === 'wash') this.commitWash(r);
@@ -592,6 +599,7 @@ export class Surface {
 
   cancelStroke() {
     if (!this.b) return;
+    this.chip?.end();
     if (!this.layered) {
       const g = this.bctx;
       g.save(); g.globalCompositeOperation = 'copy'; g.drawImage(this.before, 0, 0); g.restore();

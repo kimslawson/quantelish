@@ -59,6 +59,17 @@ export const PIGMENT = {
     for (let i = 0; i < 3; i++) out[i] = enc(GINV[i][0] * p0 + GINV[i][1] * p1 + GINV[i][2] * p2);
   },
 };
+// The same two conversions for the graphics chip; the twelve bands travel as three vec4s.
+const glsl = (a) => [0, 4, 8].map((i) => `vec4(${a.slice(i, i + 4).map((v) => v.toFixed(6)).join()})`);
+const [R3, G3, B3] = BASIS.map(glsl);
+export const GLSL_PIGMENT = `
+vec3 toLin(vec3 c){return mix(c/12.92,pow((c+.055)/1.055,vec3(2.4)),step(.04045,c));}
+vec3 toSrgb(vec3 c){c=clamp(c,0.,1.);return mix(c*12.92,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c));}
+void toPigment(vec3 c,out vec4 a,out vec4 b,out vec4 d){c=toLin(clamp(c,0.,1.));
+${['a', 'b', 'd'].map((v, i) => `${v}=log(max(vec4(${EPS}),c.r*${R3[i]}+c.g*${G3[i]}+c.b*${B3[i]}));`).join('')}}
+vec3 fromPigment(vec4 a,vec4 b,vec4 d){a=exp(a);b=exp(b);d=exp(d);
+vec3 p=vec3(${[R3, G3, B3].map((V) => `dot(a,${V[0]})+dot(b,${V[1]})+dot(d,${V[2]})`).join(',')});
+return toSrgb(vec3(${GINV.map((r) => `dot(p,vec3(${r.map((v) => v.toFixed(6)).join()}))`).join(',')}));}`;
 export const DIGITAL = {
   n: 3,
   to(r, g, b, out, o = 0) { out[o] = r; out[o + 1] = g; out[o + 2] = b; },

@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quantelish test bench</title>
+<style>
+body { margin: 0; padding: 24px; font: 17px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Segoe UI", sans-serif; background: #dcdcdc; color: #111; }
+main { max-width: 760px; margin: 0 auto; } h1 { margin: 0 0 4px; font-size: 26px; } h2 { margin: 28px 0 6px; font-size: 19px; color: #000a8c; } p { margin: 0 0 12px; }
+button { font: inherit; font-weight: 600; padding: 12px 20px; border: 1px solid #8b9fe6; border-radius: 6px; background: #c3d0ff; color: #00168a; } button:disabled { opacity: .5; }
+table { border-collapse: collapse; width: 100%; background: #fff; margin: 12px 0; font-variant-numeric: tabular-nums; } th, td { padding: 8px 10px; border: 1px solid #bbb; text-align: right; } th:first-child, td:first-child { text-align: left; }
+#pad { height: 260px; background: #555; color: #eee; display: grid; place-items: center; text-align: center; touch-action: none; user-select: none; -webkit-user-select: none; border-radius: 6px; padding: 12px; white-space: pre-line; }
+.quick { font-weight: 700; color: #0a5a04; } .slow { font-weight: 700; color: #a01010; }
+</style>
+</head>
+<body>
+<main>
+<h1>Quantelish test bench</h1>
+<p id="about"></p>
+<h2>1. Smudge: processor against graphics chip</h2>
+<p>Takes about 15 seconds. Leave the page alone while it runs. Under 16 ms a frame is smooth.</p>
+<button id="go">run the test</button>
+<div id="out"></div>
+<h2>2. Finger or palm?</h2>
+<p>Tap the pad a few times with a fingertip, then a thumb, then rest your palm on it. It lists how large each touch was.</p>
+<div id="pad">touch here</div>
+<p id="touches" style="margin-top:12px"></p>
+</main>
+<script type="module">
+import { Surface } from '../js/brush.js';
+import { gpu } from '../js/gpu.js';
+const $ = (s) => document.querySelector(s), W = 2732, H = 1738, frame = () => new Promise((r) => requestAnimationFrame(r));
+$('#about').textContent = `${screen.width} × ${screen.height} at ${devicePixelRatio}x. Graphics chip: ${gpu() ? 'usable' : 'not usable here'}.`;
+
+$('#go').onclick = async () => {
+  $('#go').disabled = true;
+  const s = new Surface(null, W, H, { history: false }), I = new ImageData(W, H), D = I.data, rows = [];
+  for (let y = 0, k = 0; y < H; y++) for (let x = 0; x < W; x++, k += 4) { D[k] = 128 + 90 * Math.sin(x / 90) + Math.random() * 12; D[k + 1] = 120 + 80 * Math.cos(y / 70); D[k + 2] = 110 + 70 * Math.sin((x + y) / 120); D[k + 3] = 255; }
+  const done = () => s.bctx.getImageData(0, 0, 1, 1), kept = {};
+  // time whole strokes, waiting for the result only at the end, so the waiting doesn't distort it
+  const time = async (useGpu, size, pigment, steps) => {
+    s.useGpu = useGpu; s.bctx.putImageData(I, 0, 0); done(); await frame(); await frame();
+    const t0 = performance.now();
+    s.beginStroke({ tool: 'smudge', size, pigment, opacity: 1, softness: 0.3, colour: { r: 0, g: 0, b: 0 } }, { x: 500, y: 800, pressure: 1 }); s.flush(); done();
+    const t1 = performance.now();
+    for (let k = 1; k <= steps; k++) { s.strokeTo({ x: 500 + (k % 30) * 55, y: 800 + Math.sin(k / 3) * 300, pressure: 1 }); s.flush(); }
+    done(); const t2 = performance.now(); s.endStroke();
+    kept[useGpu] = s.bctx.getImageData(300, 400, 1800, 800).data;
+    return { start: t1 - t0, each: (t2 - t1) / steps };
+  };
+  if (gpu()) await time(true, 100, true, 5); // the first use sets things up
+  for (const [size, pigment] of [[60, true], [200, false], [200, true], [400, true], [800, true]]) {
+    $('#out').textContent = `smudging at ${size} px…`; await frame();
+    const steps = 30, c = await time(false, size, pigment, steps), g = gpu() && await time(true, size, pigment, steps);
+    let apart = 0; if (g) { const a = kept.false, b = kept.true; for (let k = 0; k < a.length; k += 4) apart += Math.abs(a[k] - b[k]); apart /= a.length / 4; }
+    rows.push([`${size} px ${pigment ? 'pigment' : 'digital'}`, c.each, g && g.each, c.start, g && g.start, g ? apart.toFixed(2) : '']);
+  }
+  const ms = (v, mark) => (v ? `<td class="${mark ? (v < 16 ? 'quick' : 'slow') : ''}">${v.toFixed(1)}</td>` : '<td>none</td>');
+  $('#out').innerHTML = `<table><tr><th>brush</th><th>processor, ms a frame</th><th>graphics chip, ms a frame</th><th>processor, start</th><th>graphics chip, start</th><th>difference</th></tr>${rows.map((r) => `<tr><td>${r[0]}</td>${ms(r[1], 1)}${ms(r[2], 1)}${ms(r[3])}${ms(r[4])}<td>${r[5]}</td></tr>`).join('')}</table>`;
+  window.rows = rows; $('#go').disabled = false;
+};
+
+const seen = [], now = new Map(), pad = $('#pad');
+const size = (e) => [e.width, e.height].map((v) => Math.round(v));
+const show = () => { pad.textContent = [...now.values()].map((t) => `${t.big[0]} × ${t.big[1]}`).join('\n') || 'touch here'; };
+pad.onpointerdown = (e) => { now.set(e.pointerId, { type: e.pointerType, first: size(e), big: size(e) }); show(); };
+pad.onpointermove = (e) => { const t = now.get(e.pointerId); if (t) { t.big = t.big.map((v, i) => Math.max(v, size(e)[i])); show(); } };
+pad.onpointerup = pad.onpointercancel = (e) => { const t = now.get(e.pointerId); if (!t) return; now.delete(e.pointerId); show(); seen.unshift(`${t.type} ${t.first.join(' × ')}, largest ${t.big.join(' × ')}${e.type === 'pointercancel' ? ', rejected by the iPad' : ''}`); $('#touches').innerHTML = seen.slice(0, 14).join('<br>'); };
+</script>
+</body>
+</html>

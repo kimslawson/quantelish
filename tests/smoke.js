@@ -52,6 +52,24 @@ const tests = {
     assert.equal((await pixel(p, 300, 300))[3], 0, 'the eraser leaves bare paper');
   },
 
+  async 'smudge looks the same on the graphics chip, and survives losing it'(p) {
+    assert.ok(await p.run(`import('/js/gpu.js').then((m) => !!m.gpu())`), 'this Chrome has WebGL 2');
+    const scene = async (gpu, pigment) => {
+      await p.run(`(() => { const d = quantelish.doc, g = d.bctx; d.useGpu = ${gpu}; g.clearRect(0, 0, d.w, d.h); g.fillStyle = 'rgb(40,72,200)'; g.fillRect(200, 200, 500, 900); g.fillStyle = 'rgb(244,208,48)'; g.fillRect(700, 200, 500, 900); })()`);
+      await stroke(p, 'smudge', BLUE, [[500, 400], [900, 450], [600, 600], [1300, 700], [1300, 150], [3, 3]], { size: 160, softness: 0.5, pigment });
+      return remember(p);
+    };
+    for (const pigment of [false, true]) {
+      const cpu = await scene(false, pigment); await scene(true, pigment); const d = await p.run(`(() => { const a = seen[${cpu}], b = seen[${cpu} + 1]; let most = 0, sum = 0; for (let k = 0; k < a.length; k++) { const e = Math.abs(a[k] - b[k]); sum += e; if (e > most) most = e; } return { most, mean: sum / a.length }; })()`);
+      assert.ok(d.mean < 0.2 && d.most <= 16, `pigment ${pigment}: ${JSON.stringify(d)}`);
+    }
+    const i = await remember(p);
+    await p.run(`(async () => { const { gpu } = await import('/js/gpu.js'), d = quantelish.doc, b = { tool: 'smudge', size: 100, softness: 0.5, opacity: 1, colour: ${JSON.stringify(BLUE)} };
+      d.beginStroke(b, { x: 600, y: 900, pressure: 1 }); d.strokeTo({ x: 700, y: 900, pressure: 1 }); d.flush(); gpu().gl.getExtension('WEBGL_lose_context').loseContext(); d.strokeTo({ x: 800, y: 900, pressure: 1 }); d.endStroke(); })()`);
+    await same(p, i, 'a stroke cut short leaves the picture as it was');
+    await stroke(p, 'smudge', BLUE, [[600, 900], [900, 900]], { size: 100 }); assert.ok((await differs(p, i)).count > 100, 'and smudging still works');
+  },
+
   async 'painting with a pointer, and shapes'(p) {
     await p.drag([300, 400], [500, 420], [700, 400]);
     assert.equal(await p.run('quantelish.doc.undoStack.length'), 1);

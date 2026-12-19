@@ -153,7 +153,7 @@ clearStatusBar();
 
 // a new picture fills the screen, pixel for pixel
 const pageSize = () => [viewport.clientWidth, viewport.clientHeight].map((n) => Math.min(4096, Math.round(n * DPR)));
-const doc = new Surface(stage, ...pageSize());
+const doc = new Surface(stage, ...pageSize(), { gpu: true });
 const sizeStage = () => { stage.style.width = doc.w + 'px'; stage.style.height = doc.h + 'px'; };
 sizeStage();
 doc.onchange = () => { draftSoon(); refresh(); };
