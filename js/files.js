@@ -1,7 +1,8 @@
 // Versioned files, kept in the browser (IndexedDB).
 //
 //   files: { id, name, w, h, count, modified }
-//   revs:  [id, n] → PNG bytes, n = 1 … count; and 'mix' → the mixing area
+//   revs:  [id, n] → PNG bytes, n = 1 … count; 'mix' → the mixing area;
+//          ['draft', id or 'new'] → unsaved changes to that file, or to a picture never saved
 //
 // Saving always appends: revisions are never rewritten, and there are no branches.
 // Where IndexedDB isn't available, files live in memory and last until the page closes.
@@ -64,9 +65,26 @@ export async function saveMix(blob) {
   await tx('readwrite', (_, revs) => { data ? revs.put(data, 'mix') : revs.delete('mix'); });
 }
 
+// Drafts: { rev, name, w, h, data }, the picture with its unsaved changes as PNG bytes, and
+// the revision they were made to. There's at most one per file.
+const draftKey = (id) => ['draft', id ?? 'new'];
+export async function loadDraft(id) {
+  const d = (await opening) ? await read('revs', draftKey(id)) : null;
+  return d ? { ...d, blob: new Blob([d.data], { type: 'image/png' }) } : null;
+}
+export async function saveDraft(id, { blob, ...about }) {
+  if (!(await opening)) return;
+  const data = await blob.arrayBuffer();
+  await tx('readwrite', (_, revs) => { revs.put({ ...about, data }, draftKey(id)); });
+}
+export async function dropDraft(id) {
+  if (await opening) await tx('readwrite', (_, revs) => { revs.delete(draftKey(id)); });
+}
+
 // Append a revision (creating the file if it's new) and return the updated file record.
 // The number is worked out inside the transaction, so two open tabs can't overwrite each other.
 export async function addRevision({ id, name, w, h }, blob) {
+  const draft = draftKey(id);
   const data = await blob.arrayBuffer(); // bytes, not a Blob: older iPads lose stored Blobs
   id ??= Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const next = (old) => ({ name, w, h, ...old, id, count: (old?.count || 0) + 1, modified: Date.now() });
@@ -81,6 +99,7 @@ export async function addRevision({ id, name, w, h }, blob) {
     rq.onsuccess = () => {
       const rec = next(rq.result);
       files.put(rec); revs.add(data, [id, rec.count]);
+      revs.delete(draft); // together or not at all: what was a draft is now a revision
       done(rec);
     };
   });
@@ -128,6 +147,7 @@ export async function removeFile(id) {
   return tx('readwrite', (files, revs) => {
     files.delete(id);
     revs.delete(IDBKeyRange.bound([id, 0], [id, Infinity]));
+    revs.delete(draftKey(id));
   });
 }
 

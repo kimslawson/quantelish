@@ -15,6 +15,7 @@ Run locally: `python3 -m http.server 8765`, then open http://localhost:8765
 - Palette: tap a swatch to take it, hold to store; paint in the mix area, tap it to pick. The mixing brush is the picture's brush, eraser included (wash and restore paint instead)
 - Files are a straight list of revisions: `save` appends one, whichever revision you changed. Drag `Revision x of y` to scrub through them on the artboard; a scrub is one undo step, so unsaved changes can be got back
 - Rename a picture by editing its name in the Picture tab. `open` lists files to open; `pictures` lists them to rename, duplicate (with their history) or delete
+- Unsaved changes are kept as a draft in the browser and come back after a reload or a dropped tab, as a step you can undo
 - `import` starts a new picture from an image on the device; `export` saves a PNG to it
 - Zoom: drag the green slider or tap − and +; double-click the percentage to fit the screen
 - The eraser goes back to bare paper; the restore brush paints back the revision you're working from

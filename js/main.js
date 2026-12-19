@@ -1,6 +1,6 @@
 import { Surface } from './brush.js';
 import { pannable } from './pan.js';
-import { listFiles, getFile, getRevision, addRevision, renameFile, removeFile, duplicateFile, encodePNG, lasting } from './files.js';
+import { listFiles, getFile, getRevision, addRevision, renameFile, removeFile, duplicateFile, loadDraft, saveDraft, dropDraft, encodePNG, lasting } from './files.js';
 import { TOOL_ICONS, SHAPE_ICONS, BADGE } from './icons.js';
 import { Palette, defaultSwatches } from './palette.js';
 import {
@@ -50,7 +50,7 @@ function save() {
   clearTimeout(saveT);
   saveT = setTimeout(writeState, 300);
 }
-const leaving = () => { if (saveT) writeState(); };
+const leaving = () => { if (saveT) writeState(); if (draftT) writeDraft(); };
 addEventListener('pagehide', leaving);
 document.addEventListener('visibilitychange', () => { if (document.hidden) leaving(); });
 
@@ -145,7 +145,7 @@ const pageSize = () => [window.innerWidth, window.innerHeight - panelH()].map((n
 const doc = new Surface(stage, ...pageSize());
 const sizeStage = () => { stage.style.width = doc.w + 'px'; stage.style.height = doc.h + 'px'; };
 sizeStage();
-doc.onchange = () => refresh();
+doc.onchange = () => { draftSoon(); refresh(); };
 
 // Zoom, where 1 is 100%: one picture pixel to one screen pixel. At 0% there'd be nothing to
 // see or to zoom back into, so it stops just short.
@@ -283,6 +283,57 @@ const canStep = () => !session && !active && working !== 'open';
 function undo() { if (canStep() && doc.undo()) syncStore(); }
 function redo() { if (canStep() && doc.redo()) syncStore(); }
 
+// ----- autosave -----
+// Unsaved changes are kept as a draft, written a moment after painting stops, so they survive
+// a reload or a dropped tab. Nothing unsaved, no draft.
+const DRAFT_REST = 1000;  // wait for a pause this long…
+const DRAFT_MOST = 5000;  // …but while painting goes on and on, write at least this often
+let draftT = 0, draftDue = 0, drafts = Promise.resolve(); // writes and removals, strictly in turn
+
+function draftSoon() {
+  const now = performance.now();
+  draftDue ||= now + DRAFT_MOST;
+  clearTimeout(draftT);
+  draftT = setTimeout(() => {
+    if (active || session || working) draftSoon(); // not in the middle of something
+    else writeDraft();
+  }, Math.max(100, Math.min(DRAFT_REST, draftDue - now)));
+}
+function writeDraft() {
+  clearTimeout(draftT); draftT = draftDue = 0;
+  const id = file?.id, { rev, dirty } = doc.meta;
+  if (!dirty) return forgetDraft();
+  const about = { rev, name: docName(), w: doc.w, h: doc.h }, png = encodePNG(doc.base); // as it is right now
+  drafts = drafts.then(async () => saveDraft(id, { ...about, blob: await png })).catch(() => { /* no room: nothing lost but the safety net */ });
+  return drafts;
+}
+function forgetDraft() {
+  clearTimeout(draftT); draftT = draftDue = 0;
+  const id = file?.id;
+  drafts = drafts.then(() => dropDraft(id)).catch(() => {});
+  return drafts;
+}
+// Put a draft back on the artboard, as a change that undo can take away again.
+async function recoverDraft(d) {
+  const img = await createImageBitmap(d.blob);
+  doc.edit((g) => { g.clearRect(0, 0, doc.w, doc.h); g.drawImage(img, 0, 0); });
+  img.close();
+  flash(d.rev ? `Recovered unsaved changes. Undo goes back to revision ${d.rev}.` : 'Recovered your unsaved picture.');
+}
+async function recoverNew() {
+  working = 'open';
+  try {
+    const d = await loadDraft();
+    if (d) {
+      suggested = d.name === 'Untitled' ? '' : d.name;
+      startPicture(d.w, d.h);
+      await recoverDraft(d);
+    }
+  } catch { /* unreadable: start blank */ }
+  working = false;
+  renderPanel();
+}
+
 // Returns false if it was cancelled or failed.
 async function saveRevision() {
   if (!canSave() || active) return false;
@@ -297,10 +348,12 @@ async function saveRevision() {
   working = true; refresh();
   const copy = doc.copy(), seq = doc.seq;
   try {
+    await drafts; // a draft still being written mustn't land after the save
     file = await addRevision({ id: file?.id, name, w: doc.w, h: doc.h }, await encodePNG(copy));
     // anything painted while it was saving is a change to the new revision
     doc.meta = { rev: file.count, dirty: doc.seq !== seq };
     doc.store = copy; storeRev = file.count;
+    if (doc.meta.dirty) draftSoon();
     state.fileId = file.id; save();
     flash(`Saved revision ${file.count}${lasting ? '' : ' (until this page closes)'}`);
     return true;
@@ -319,7 +372,8 @@ async function settle() {
   if (!idle()) return false;
   if (!doc.meta.dirty) return true;
   const v = await confirmModal({ title: 'Save your changes?', body: `“${docName()}” has changes that haven't been saved.`, ok: 'Save', alt: "Don't save" });
-  return v === 'alt' || (v === true && saveRevision());
+  if (v === 'alt') { await forgetDraft(); return true; }
+  return v === true && saveRevision();
 }
 
 function startPicture(w, h) {
@@ -340,12 +394,17 @@ async function openFile(id) {
     const rec = await getFile(id);
     if (!rec) throw new Error('gone');
     file = rec;
-    const img = await revisionImage(rec.count);
+    const draft = await loadDraft(id).catch(() => null);
+    const rev = draft ? clamp(draft.rev, 1, rec.count) : rec.count, img = await revisionImage(rev);
     startPicture(rec.w, rec.h);
-    doc.show(img); doc.store = doc.copy(); storeRev = rec.count;
-    doc.meta = { rev: rec.count, dirty: false };
+    doc.show(img); doc.store = doc.copy(); storeRev = rev;
+    doc.meta = { rev, dirty: false };
     state.fileId = id; save(); listing = '';
-  } catch { file = was; flash("That file couldn't be opened"); }
+    if (draft) await recoverDraft(draft).catch(() => {});
+  } catch {
+    file = was; flash("That file couldn't be opened");
+    if (doc.meta.dirty) draftSoon(); // its draft went when we set out
+  }
   working = false;
   renderPanel();
 }
@@ -397,7 +456,7 @@ async function pickFile(id) {
 async function rename(id, name) {
   name = name.trim();
   if (!name) { refresh(); return; }
-  if (!id) suggested = name;
+  if (!id) { suggested = name; if (doc.meta.dirty) draftSoon(); }
   else {
     try { await renameFile(id, name); } catch { flash("Couldn't rename it"); refresh(); return; }
     if (file?.id === id) file.name = name;
@@ -427,7 +486,8 @@ async function deleteChosen() {
       (open ? ' This is the picture you have open, so the artboard will be cleared too.' : ''),
   });
   if (!ok) return;
-  try { await removeFile(id); } catch { flash("Couldn't delete it"); return; }
+  if (open) clearTimeout(draftT);
+  try { await drafts; await removeFile(id); } catch { flash("Couldn't delete it"); return; }
   for (const [k, img] of decoded) if (k.startsWith(id + '/')) { decoded.delete(k); img.close(); }
   if (open) {
     file = null; suggested = ''; state.fileId = null; save();
@@ -1169,7 +1229,7 @@ document.addEventListener('touchmove', (e) => { if (!e.target.closest('.scrolls'
 
 renderPanel();
 fit();
-if (state.fileId) openFile(state.fileId); // carry on with the last file
+if (state.fileId) openFile(state.fileId); else recoverNew(); // carry on where we left off
 addEventListener('resize', () => { if (view.fitted) fit(); if (palette.open) palette.ensureMix(); queuePreview(); });
 
 window.quantelish = { state, doc, view, palette, get file() { return file; } }; // for poking at from the console

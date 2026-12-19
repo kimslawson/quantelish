@@ -84,6 +84,32 @@ const tests = {
     assert.equal(await p.run(here), last, 'the same after a reload');
   },
 
+  async 'autosave: unsaved work comes back, and only unsaved work'(p) {
+    const drafts = () => p.run(`new Promise((r) => { indexedDB.open('quantelish').onsuccess = (e) => { e.target.result.transaction('revs').objectStore('revs').getAllKeys().onsuccess = (g) => r(g.target.result.filter((k) => k[0] === 'draft').length); }; })`);
+    const drafted = async (n) => { for (const end = Date.now() + 8000; Date.now() < end; await sleep(50)) if (await drafts() === n) return; throw new Error(`never had ${n} drafts`); };
+    const blue = (y) => pixel(p, 800, y).then(([r, g, b, a]) => a === 255 && b === 200), meta = () => p.run('({ ...quantelish.doc.meta })');
+    const reload = async (dirty) => { await p.open(); await p.until(`quantelish.doc.meta.dirty === ${dirty} && (${dirty} || quantelish.doc.meta.rev > 0)`, dirty ? 'the draft to come back' : 'the saved picture'); };
+    // a picture that was never saved, with a name
+    await tab(p, 'picture'); await p.click('.fname'); await p.type('Boats', 'Enter');
+    await stroke(p, 'paint', BLUE, [[200, 300], [1500, 300]]); await drafted(1);
+    await reload(true); assert.ok(await blue(300), 'the painting came back');
+    assert.equal(await p.run(`document.querySelector('#docname').textContent`), 'Boats');
+    await p.click('#undo'); assert.ok(!(await blue(300)), 'undo takes it away'); await p.click('#redo');
+    await act(p, 'save'); await p.until('quantelish.file?.count === 1'); assert.equal(await drafts(), 0, 'saving uses up the draft');
+    // changes to a saved file, made to an older revision
+    await stroke(p, 'paint', BLUE, [[200, 500], [1500, 500]]); await save(p);
+    await p.click('[data-val="revision"]', 0.06); await p.until('quantelish.doc.meta.rev === 1 && !quantelish.doc.meta.dirty');
+    await stroke(p, 'paint', BLUE, [[200, 700], [1500, 700]]); await drafted(1);
+    await reload(true); assert.deepEqual([await blue(300), await blue(500), await blue(700)], [true, false, true]);
+    await p.click('#undo'); assert.deepEqual(await meta(), { rev: 1, dirty: false }); assert.ok(!(await blue(700)));
+    await drafted(0); await p.click('#redo'); await drafted(1);
+    // saved, there's nothing to bring back; told not to save, it stays gone
+    await save(p); await reload(false); assert.equal((await meta()).rev, 3);
+    await stroke(p, 'paint', BLUE, [[200, 900], [1500, 900]]); await drafted(1);
+    await act(p, 'new'); await answer(p, 'alt'); await p.until('!quantelish.file'); await drafted(0);
+    await p.open(); await sleep(400); assert.deepEqual(await meta(), { rev: 0, dirty: false });
+  },
+
   async 'files: name, rename, duplicate, delete'(p) {
     await tab(p, 'picture');
     await p.click('.fname'); await p.type('Boats', 'Enter');
