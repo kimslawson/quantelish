@@ -7,6 +7,7 @@
   --pad: 5px;
 
   --panel: #dcdcdc;
+  --dark: #555;             /* behind the badge and the iPad's status bar; same as the app icon */
   --rule: #7c7c7c;          /* thick separators between sections */
   --cell: #ececec;
   --cell-edge: #b9b9b9;
@@ -33,7 +34,7 @@ body {
 }
 /* Where the app runs under the iPad's status bar, a dark strip keeps clear of it and shows up
    its white text. --bar is set by main.js when the iPad doesn't say how tall the bar is. */
-body { padding-top: max(env(safe-area-inset-top), var(--bar, 0px)); background: #555; }
+body { padding-top: max(env(safe-area-inset-top), var(--bar, 0px)); background: var(--dark); }
 body.menu-bottom { flex-direction: column-reverse; }
 button { font: inherit; color: inherit; touch-action: manipulation; }
 
@@ -66,10 +67,10 @@ body.menu-bottom #panel {
 
 /* category column: the New Canon tabs */
 #cats { --icons: 44px; display: grid; grid-template-columns: var(--icons) 1fr; grid-template-rows: repeat(4, 1fr); padding: 0; width: 146px; flex: none; }
-/* top left, above the icons: the badge, raised out of the dark grey of the separators */
+/* top left, above the icons: the badge, raised out of its dark grey ground */
 .badge {
-  display: grid; place-items: center; background: var(--rule); color: #868686;
-  --up: rgba(255,255,255,.5); --down: rgba(0,0,0,.5);
+  display: grid; place-items: center; background: var(--dark); color: #626262;
+  --up: rgba(255,255,255,.42); --down: rgba(0,0,0,.55);
 }
 .badge svg { width: 100%; max-height: 100%; filter: drop-shadow(-.5px -.6px 0 var(--up)) drop-shadow(.6px .8px .4px var(--down)); }
 #cats button {
