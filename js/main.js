@@ -138,10 +138,21 @@ function commitColour() { pushColour(); save(); refresh(); }
 // ---------------------------------------------------------------- picture & view
 
 const viewport = $('#viewport'), stage = $('#stage'), ring = $('#ring');
-const panelH = () => $('#panel').getBoundingClientRect().height;
+
+// From the Home Screen, recent iPadOS can put the app under the status bar and yet report that
+// the bar takes no room (WebKit bug 301994). If we have the whole height of the screen and
+// haven't been told of a bar, leave room for one.
+function clearStatusBar() {
+  const root = document.documentElement.style;
+  root.setProperty('--bar', '0px');
+  const told = parseFloat(getComputedStyle(document.body).paddingTop) > 0;
+  const high = (innerWidth > innerHeight ? Math.min : Math.max)(screen.width, screen.height); // iPads don't turn these round
+  if (navigator.standalone === true && !told && innerHeight >= high - 1) root.setProperty('--bar', '32px');
+}
+clearStatusBar();
 
 // a new picture fills the screen, pixel for pixel
-const pageSize = () => [window.innerWidth, window.innerHeight - panelH()].map((n) => Math.min(4096, Math.round(n * DPR)));
+const pageSize = () => [viewport.clientWidth, viewport.clientHeight].map((n) => Math.min(4096, Math.round(n * DPR)));
 const doc = new Surface(stage, ...pageSize());
 const sizeStage = () => { stage.style.width = doc.w + 'px'; stage.style.height = doc.h + 'px'; };
 sizeStage();
@@ -1230,6 +1241,6 @@ document.addEventListener('touchmove', (e) => { if (!e.target.closest('.scrolls'
 renderPanel();
 fit();
 if (state.fileId) openFile(state.fileId); else recoverNew(); // carry on where we left off
-addEventListener('resize', () => { if (view.fitted) fit(); if (palette.open) palette.ensureMix(); queuePreview(); });
+addEventListener('resize', () => { clearStatusBar(); if (view.fitted) fit(); if (palette.open) palette.ensureMix(); queuePreview(); });
 
 window.quantelish = { state, doc, view, palette, get file() { return file; } }; // for poking at from the console

@@ -175,6 +175,25 @@ const tests = {
     assert.notEqual(await colour(), c, 'one finger moves the slider');
   },
 
+  async 'everything stays clear of the iPad status bar'(p) {
+    const tops = () => p.run(`['.badge', '#persist .cell', '#viewport'].map((s) => Math.round(document.querySelector(s).getBoundingClientRect().top))`);
+    const flip = () => act(p, 'flip').then(() => sleep(80));
+    assert.deepEqual(await tops(), [0, 5, 155], 'no bar, no strip');
+    // an iPad that says how tall the bar is
+    await p.cdp('Emulation.setSafeAreaInsetsOverride', { insets: { top: 24 } }); await sleep(80);
+    assert.deepEqual(await tops(), [24, 29, 179]);
+    await flip(); assert.equal((await tops())[2], 24, 'the picture clears it when the menu is at the bottom'); await flip();
+    await p.cdp('Emulation.setSafeAreaInsetsOverride', { insets: {} });
+    // one that doesn't: opened from the Home Screen, covering the whole screen, portrait then landscape
+    await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `Object.defineProperty(navigator, 'standalone', { get: () => true }); for (const [k, v] of [['width', 834], ['height', 1194]]) Object.defineProperty(screen, k, { get: () => v });` });
+    for (const [w, h, want] of [[834, 1194, 32], [1194, 834, 32], [1194, 802, 0]]) {
+      await p.size(w, h); await p.open();
+      assert.equal((await tops())[0], want, `${w} x ${h}`);
+      assert.equal(await p.run(`document.querySelector('#viewport').getBoundingClientRect().bottom`), h, 'and nothing is pushed off the bottom');
+      assert.equal(await value(p, 'zoom'), '100%', 'a new picture still fits exactly');
+    }
+  },
+
   async 'zoom: 1% to 1000% with 100% in the middle'(p) {
     const fill = () => p.run(`parseFloat(document.querySelector('.zoom').style.getPropertyValue('--p'))`);
     assert.equal(await value(p, 'zoom'), '100%'); assert.equal(await fill(), 50);

@@ -13,3 +13,5 @@
 - **Trim old revisions.** Every revision is a full picture. Show how much space files use, and allow thinning them out.
 - **Measure on a real iPad.** All timings and memory figures so far are from headless Chrome on a Mac. Look first at
   pigment smudge with brushes over 200 px, which is already about one frame's worth of work there.
+- **Choose a licence.** The repo is public but has none, so nobody may legally reuse the code. MIT is the usual simple
+  choice if reuse is fine; leave it out if not.
