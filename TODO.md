@@ -1,7 +1,5 @@
 # To do
 
-- **About screen.** Tapping the Q badge opens it. Contents to be decided; candidates are name and version, a credit
-  to the Quantel Paintbox, and the gestures and keyboard shortcuts.
 - **Native app for iPad and Mac, with haptics.** A small shell around the web app that plays a bump when the zoom slider
   lands on 100%. Browsers can't do this.
   - Mac: `NSHapticFeedbackManager` (trackpad).
@@ -11,7 +9,10 @@
 - **Two tabs at once.** Drafts are kept per file, and there's only one for pictures that have never been saved. Two tabs
   working on the same one overwrite each other's draft.
 - **Trim old revisions.** Every revision is a full picture. Show how much space files use, and allow thinning them out.
-- **Measure on a real iPad.** All timings and memory figures so far are from headless Chrome on a Mac. Look first at
-  pigment smudge with brushes over 200 px, which is already about one frame's worth of work there.
+- **Palm rejection.** Middling on a real iPad without a Pencil. Idea: ignore touches with a large contact area, and drop
+  a stroke if its touch spreads. Needs readings of finger and palm sizes from the iPad first.
+- **Smudge speed on the iPad.** Three to four times faster than it was, but a 400 px pigment smudge still takes about a
+  frame on a Mac. If it lags on the iPad, move it to the graphics chip (WebGL).
+- **Try it with an Apple Pencil.** Pressure and one-finger panning after Pencil use are untested.
 - **Choose a licence.** The repo is public but has none, so nobody may legally reuse the code. MIT is the usual simple
   choice if reuse is fine; leave it out if not.

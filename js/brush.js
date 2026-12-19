@@ -43,6 +43,19 @@ export function roundTip(soft) {
   });
 }
 
+// How firmly each point of a round fingertip D pixels across presses, 0 to 1.
+let lastTip = {};
+function fingertip(D, soft) {
+  if (lastTip.D === D && lastTip.soft === soft) return lastTip.tip;
+  const tip = new Float32Array(D * D), hard = 1 - soft;
+  for (let j = 0, i = 0; j < D; j++) for (let k = 0; k < D; k++, i++) {
+    const x = k + 0.5 - D / 2, y = j + 0.5 - D / 2, t = clamp((Math.sqrt(x * x + y * y) / (D / 2) - hard) / soft, 0, 1);
+    tip[i] = 1 - t * t * (3 - 2 * t);
+  }
+  lastTip = { D, soft, tip };
+  return tip;
+}
+
 function airTip() {
   return memo('air', () => {
     const c = mkCanvas(TIP, TIP), g = c.getContext('2d'), r = TIP / 2;
@@ -94,6 +107,8 @@ const FLOW = 0.08;      // airbrush, per dab
 const SMEAR = 0.45;     // smudge: how strongly the carried paint is laid down, per dab
 const PICKUP = 0.4;     // smudge: how much the finger picks up, per dab
 const TILE = 256;      // reading pixels back for pigment and smudge
+const CELL = 64;       // smudge works on the picture in squares this size
+const CELLS = 240;     // and keeps this many at hand, about 50 MB at most
 const UNDO = 64;       // undo keeps only the squares of this size that a change touched
 
 const PAPER = { r: 255, g: 255, b: 255 };
@@ -107,12 +122,11 @@ export class Surface {
     this.budget = opts.budget || 160e6; // bytes of undo data; the oldest steps go when it's full
     this.base = mkCanvas(this.w, this.h);
     this.stroke = mkCanvas(this.w, this.h);
-    this.overlay = mkCanvas(this.w, this.h);
+    this.overlay = mkCanvas(1, 1); // full size once it's needed; see octx
     this.base.className = 's-base'; this.stroke.className = 's-stroke'; this.overlay.className = 's-overlay';
     if (container) container.append(this.base, this.stroke, this.overlay);
     this.bctx = this.base.getContext('2d');
     this.sctx = this.stroke.getContext('2d');
-    this.octx = this.overlay.getContext('2d');
     this.undoStack = []; this.redoStack = [];
     this.store = null; // what the restore brush paints back; empty means bare paper
     // which saved revision the picture is based on (0 = none), and whether it's been changed
@@ -123,6 +137,11 @@ export class Surface {
   }
 
   // ----- helpers -----
+  get octx() {
+    const c = this.overlay;
+    if (c.width !== this.w || c.height !== this.h) { c.width = this.w; c.height = this.h; }
+    return c.getContext('2d');
+  }
   wipe() { this.bctx.clearRect(0, 0, this.w, this.h); }
   get before() {
     if (!this._before) this._before = mkCanvas(this.w, this.h);
@@ -353,6 +372,7 @@ export class Surface {
     if (this.pig) this.mixCoverage(r);
     else if (this.b.tool === 'smudge') {
       this.ensure(r); // the rectangle's margin may touch tiles no dab has read yet
+      for (const c of this.cells.values()) if (c.changed) this.writeCell(c);
       this.bctx.putImageData(this.px, 0, 0, r.x, r.y, r.w, r.h);
     }
   }
@@ -393,8 +413,9 @@ export class Surface {
   startSmudge(p) {
     const D = (this.smD = Math.max(2, Math.round(this.b.size)));
     this.space = this.b.pigment ? PIGMENT : DIGITAL;
-    const n = this.space.n, soft = Math.max(0.5, this.b.softness), hard = 1 - soft;
-    this.smTip = new Float32Array(D * D);
+    this.cells = new Map();
+    const n = this.space.n, soft = Math.max(0.5, this.b.softness);
+    this.smTip = fingertip(D, soft);
     this.carry = new Float32Array(D * D * n);
     this.carryA = new Float32Array(D * D);
     const x0 = Math.round(p.x - D / 2), y0 = Math.round(p.y - D / 2);
@@ -403,9 +424,7 @@ export class Surface {
     const P = this.px.data;
     for (let j = 0, i = 0; j < D; j++) {
       for (let k = 0; k < D; k++, i++) {
-        const dist = Math.hypot(k + 0.5 - D / 2, j + 0.5 - D / 2) / (D / 2), t = clamp((dist - hard) / soft, 0, 1);
-        this.smTip[i] = 1 - t * t * (3 - 2 * t);
-        if (!r) continue;
+        if (!r || this.smTip[i] === 0) continue;
         // past the picture's edge, carry the edge pixel
         const o = (clamp(y0 + j, r.y, r.y + r.h - 1) * this.w + clamp(x0 + k, r.x, r.x + r.w - 1)) * 4;
         this.carryA[i] = P[o + 3] / 255;
@@ -414,29 +433,76 @@ export class Surface {
     }
   }
 
+  // A square of the picture as vectors in the mixing space. Converting colours is the slow
+  // part of mixing, so it's done once on the way in and, per frame, once on the way out;
+  // the dabs in between are plain averages.
+  cell(cx, cy) {
+    const key = cy * 4096 + cx;
+    let c = this.cells.get(key);
+    if (c) return c;
+    if (this.cells.size >= CELLS) { // let the oldest go
+      const [k, old] = this.cells.entries().next().value;
+      if (old.changed) this.writeCell(old);
+      this.cells.delete(k);
+    }
+    const x = cx * CELL, y = cy * CELL, w = Math.min(CELL, this.w - x), h = Math.min(CELL, this.h - y), { space } = this, n = space.n;
+    this.ensure({ x, y, w, h });
+    c = { x, y, w, h, v: new Float32Array(w * h * n), a: new Float32Array(w * h), touched: new Uint8Array(w * h), changed: false };
+    const P = this.px.data;
+    let seen = -1, at = 0;
+    for (let j = 0, q = 0; j < h; j++) {
+      for (let i = 0, o = ((y + j) * this.w + x) * 4; i < w; i++, q++, o += 4) {
+        if (P[o + 3] === 0) continue;
+        c.a[q] = P[o + 3] / 255;
+        const rgb = (P[o] << 16) | (P[o + 1] << 8) | P[o + 2];
+        if (rgb === seen) c.v.copyWithin(q * n, at, at + n);
+        else { space.to(P[o], P[o + 1], P[o + 2], c.v, q * n); seen = rgb; at = q * n; }
+      }
+    }
+    this.cells.set(key, c);
+    return c;
+  }
+  // Put the pixels that dabs have changed back into px.
+  writeCell(c) {
+    const P = this.px.data, { space } = this, n = space.n, out = [0, 0, 0];
+    for (let j = 0, q = 0; j < c.h; j++) {
+      for (let i = 0, o = ((c.y + j) * this.w + c.x) * 4; i < c.w; i++, q++, o += 4) {
+        if (!c.touched[q]) continue;
+        c.touched[q] = 0;
+        space.from(c.v, out, q * n);
+        P[o] = out[0]; P[o + 1] = out[1]; P[o + 2] = out[2]; P[o + 3] = c.a[q] * 255;
+      }
+    }
+    c.changed = false;
+  }
+
   smudgeDab(p, a) {
     const D = this.smD, x0 = Math.round(p.x - D / 2), y0 = Math.round(p.y - D / 2);
     const r = this.clip([x0, y0, x0 + D, y0 + D]);
     if (!r) return;
-    this.ensure(r);
-    const { space, carry, carryA, smTip } = this, n = space.n, P = this.px.data, k0 = SMEAR * a * this.b.opacity;
-    const u = new Float64Array(n), v = new Float64Array(n), out = [0, 0, 0];
-    let seen = -1;
-    for (let Y = r.y; Y < r.y + r.h; Y++) {
-      for (let X = r.x; X < r.x + r.w; X++) {
-        const i = (Y - y0) * D + (X - x0), tip = smTip[i];
-        if (tip === 0) continue;
-        const o = (Y * this.w + X) * 4, s = tip * k0, A = P[o + 3] / 255, cA = carryA[i];
-        if (A === 0 && cA === 0) continue;
-        const c = (P[o] << 16) | (P[o + 1] << 8) | P[o + 2], ci = i * n;
-        if (c !== seen) { space.to(P[o], P[o + 1], P[o + 2], u); seen = c; }
-        const nA = A + (cA - A) * s, w = nA > 0 ? (cA * s) / nA : 0;
-        for (let m = 0; m < n; m++) v[m] = u[m] + (carry[ci + m] - u[m]) * w;
-        space.from(v, out);
-        P[o] = out[0]; P[o + 1] = out[1]; P[o + 2] = out[2]; P[o + 3] = nA * 255;
-        const pA = cA + (nA - cA) * PICKUP, pw = pA > 0 ? (nA * PICKUP) / pA : 0;
-        for (let m = 0; m < n; m++) carry[ci + m] += (v[m] - carry[ci + m]) * pw;
-        carryA[i] = pA;
+    const { carry, carryA, smTip } = this, n = this.space.n, k0 = SMEAR * a * this.b.opacity;
+    for (let cy = (r.y / CELL) | 0; cy * CELL < r.y + r.h; cy++) {
+      for (let cx = (r.x / CELL) | 0; cx * CELL < r.x + r.w; cx++) {
+        const c = this.cell(cx, cy), { v, a: ca, touched } = c;
+        const X0 = Math.max(r.x, c.x), X1 = Math.min(r.x + r.w, c.x + c.w), Y1 = Math.min(r.y + r.h, c.y + c.h);
+        c.changed = true;
+        for (let Y = Math.max(r.y, c.y); Y < Y1; Y++) {
+          let i = (Y - y0) * D + (X0 - x0), q = (Y - c.y) * c.w + (X0 - c.x);
+          for (let X = X0; X < X1; X++, i++, q++) {
+            const tip = smTip[i];
+            if (tip < 0.004) continue;
+            const A = ca[q], cA = carryA[i];
+            if (A === 0 && cA === 0) continue;
+            const s = tip * k0, nA = A + (cA - A) * s, w = nA > 0 ? (cA * s) / nA : 0;
+            const pA = cA + (nA - cA) * PICKUP, pw = pA > 0 ? (nA * PICKUP) / pA : 0;
+            for (let m = 0, e = q * n, f = i * n; m < n; m++, e++, f++) {
+              const mixed = v[e] + (carry[f] - v[e]) * w;
+              v[e] = mixed;
+              carry[f] += (mixed - carry[f]) * pw;
+            }
+            ca[q] = nA; carryA[i] = pA; touched[q] = 1;
+          }
+        }
       }
     }
   }
@@ -500,7 +566,7 @@ export class Surface {
     if (this.layered) this.clearStroke();
     if (this.pig && r) this.cov.clearRect(r.x, r.y, r.w, r.h);
     cancelAnimationFrame(this.raf); this.raf = 0;
-    this.b = this.carry = this.carryA = null;
+    this.b = this.carry = this.carryA = this.cells = null;
   }
 
   endStroke() {
@@ -588,7 +654,8 @@ export class Surface {
   // Start afresh on blank paper, with no history.
   reset(w, h) {
     this.w = Math.round(w); this.h = Math.round(h);
-    for (const c of [this.base, this.stroke, this.overlay]) { c.width = this.w; c.height = this.h; }
+    for (const c of [this.base, this.stroke]) { c.width = this.w; c.height = this.h; }
+    this.overlay.width = this.overlay.height = 1;
     this._before = this.mask = this.store = this.cov = this.px = null;
     this.undoStack = []; this.redoStack = [];
     this.meta = { rev: 0, dirty: false }; this.seq++;

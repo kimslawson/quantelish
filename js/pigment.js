@@ -38,6 +38,10 @@ const ENC = new Float64Array(4097).map((_, i) => {
 });
 const enc = (x) => (x <= 0 ? 0 : x >= 1 ? 255 : ENC[(Math.sqrt(x) * 4096 + 0.5) | 0]);
 
+// e^x for the logs used here, which run from log(EPS) up to 0, from a table
+const EXP_N = 16384, EXP_K = EXP_N / -Math.log(EPS);
+const EXP = new Float32Array(EXP_N + 2).map((_, i) => Math.exp(-i / EXP_K));
+
 // A mixing space turns a colour into a vector whose plain weighted average is the mix.
 // Pigment averages log-reflectance (a geometric mean of reflectances); digital averages RGB.
 export const PIGMENT = {
@@ -46,10 +50,10 @@ export const PIGMENT = {
     const lr = LIN[r], lg = LIN[g], lb = LIN[b];
     for (let i = 0; i < N; i++) out[o + i] = Math.log(Math.max(EPS, lr * R[i] + lg * G[i] + lb * B[i]));
   },
-  from(v, out) {
+  from(v, out, o = 0) {
     let p0 = 0, p1 = 0, p2 = 0;
     for (let i = 0; i < N; i++) {
-      const e = Math.exp(v[i]);
+      const e = EXP[(v[o + i] * -EXP_K + 0.5) | 0];
       p0 += e * R[i]; p1 += e * G[i]; p2 += e * B[i];
     }
     for (let i = 0; i < 3; i++) out[i] = enc(GINV[i][0] * p0 + GINV[i][1] * p1 + GINV[i][2] * p2);
@@ -58,7 +62,7 @@ export const PIGMENT = {
 export const DIGITAL = {
   n: 3,
   to(r, g, b, out, o = 0) { out[o] = r; out[o + 1] = g; out[o + 2] = b; },
-  from(v, out) { out[0] = v[0]; out[1] = v[1]; out[2] = v[2]; },
+  from(v, out, o = 0) { out[0] = v[o]; out[1] = v[o + 1]; out[2] = v[o + 2]; },
 };
 
 // Mix `{r,g,b}` colours: t = 0 gives a, t = 1 gives b.

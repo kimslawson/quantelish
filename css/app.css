@@ -68,7 +68,8 @@ body.menu-bottom #panel {
 /* category column: the New Canon tabs */
 #cats { --icons: 44px; display: grid; grid-template-columns: var(--icons) 1fr; grid-template-rows: repeat(4, 1fr); padding: 0; width: 146px; flex: none; }
 /* top left, above the icons: the badge, raised out of its dark grey ground */
-.badge {
+#cats .badge {
+  grid-column: 1; border: 0; padding: 0; box-shadow: none; cursor: pointer;
   display: grid; place-items: center; background: var(--dark); color: #626262;
   --up: rgba(255,255,255,.42); --down: rgba(0,0,0,.55);
 }
@@ -276,6 +277,28 @@ input.hexin { font: inherit; text-align: center; background: #fff; outline: 2px 
 #modal .btns { display: flex; justify-content: flex-end; gap: 8px; }
 #modal .btns .cell { height: 40px; min-width: 104px; }
 #modal .btns .cell:focus-visible { outline: 2px solid var(--navy); outline-offset: 2px; }
+
+/* about: the icon and credits on the badge's dark grey, the how-to beside them */
+#about { padding: 0; border: 0; background: none; color: var(--ink); width: min(880px, 94vw); max-height: 90vh; overflow: visible; }
+#about::backdrop { background: rgba(20,20,20,.5); }
+#about .card { display: flex; max-height: 90vh; border-radius: 10px; overflow: hidden; box-shadow: 0 18px 60px rgba(0,0,0,.5); background: var(--panel); }
+#about header { flex: 0 0 250px; padding: 26px 24px 22px; background: var(--dark); color: #eee; display: flex; flex-direction: column; align-items: flex-start; line-height: 1.45; }
+#about img { margin: -4px 0 12px -4px; }
+#about h2 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: .01em; line-height: 1.15; }
+#about p { margin: 0 0 12px; }
+#about .version { color: #c4c4c4; font-variant-numeric: tabular-nums; }
+#about .fine { font-size: 13px; color: #cfcfcf; }
+#about a { color: #c3d0ff; }
+#about header .cell { margin-top: auto; height: 40px; min-width: 104px; color: var(--ink); flex: none; }
+#about .how { flex: 1; min-width: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; padding: 24px 26px; display: grid; gap: 24px; align-content: start; }
+#about h3 { margin: 0 0 8px; padding-bottom: 6px; border-bottom: 1px solid #a9a9a9; font-size: 16px; color: var(--navy); }
+#about dl { margin: 0; display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 7px 16px; line-height: 1.35; }
+#about dt { font-weight: 650; }
+#about dd { margin: 0; color: #333; }
+@media (max-width: 680px) {
+  #about .card { flex-direction: column; overflow-y: auto; }
+  #about header { flex: none; } #about header .cell { margin-top: 4px; } #about .how { overflow: visible; flex: none; }
+}
 
 /* ------------------------------------------------------------ palette strip */
 

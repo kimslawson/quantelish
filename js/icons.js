@@ -23,12 +23,12 @@ export const TOOL_ICONS = {
 
 // The badge: a Q whose tail is a paintbrush. The ring is cut by the brush's own outline,
 // grown by an even gap, so the two stay apart at small sizes.
-export const BADGE = `<div class="badge" aria-hidden="true"><svg viewBox="0 0 44 38"><g transform="translate(1.5 1)">
+export const BADGE = `<button type="button" class="badge" data-act="about" aria-label="About Quantelish"><svg aria-hidden="true" viewBox="0 0 44 38"><g transform="translate(1.5 1)">
   <mask id="qcut"><path fill="#fff" d="M-2-2h48v42H-2z"/><path d="M19.5 16.5 26 23.7" stroke="#000" stroke-width="5.8" stroke-linecap="round"/><path d="M24.6 25.3 27.9 22.3c3.3.8 5.5 2.9 6.1 5.7.5 2.3 1.5 3.7 3.2 4.7-4.8 1.5-11.4-.8-12.6-7.4z" stroke="#000" stroke-width="3" stroke-linejoin="round"/></mask>
   <circle cx="20.5" cy="18" r="11.5" fill="none" stroke="currentColor" stroke-width="4.6" mask="url(#qcut)"/>
   <path d="M19.5 16.5 26 23.7" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/>
   <path fill="currentColor" d="M24.6 25.3 27.9 22.3c3.3.8 5.5 2.9 6.1 5.7.5 2.3 1.5 3.7 3.2 4.7-4.8 1.5-11.4-.8-12.6-7.4z"/>
-</g></svg></div>`;
+</g></svg></button>`;
 
 export const SHAPE_ICONS = {
   freehand: svg('<path d="M2.5 15.5C5 6 9 4.5 10 10.5s2.5 8.5 5.5 4 4-5.5 6-4.5"/>'),

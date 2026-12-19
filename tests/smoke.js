@@ -194,6 +194,58 @@ const tests = {
     }
   },
 
+  async 'on the picture, two fingers drag or pinch, not both by accident'(p) {
+    await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    const view = () => p.run(`({ z: Math.round(quantelish.view.s * 200), x: quantelish.view.tx, y: quantelish.view.ty })`);
+    const move = async (steps, at) => { // at(0 … 1) gives both fingers
+      const touch = (type, f) => p.cdp('Input.dispatchTouchEvent', { type, touchPoints: f.map(([x, y], id) => ({ x, y, id })) });
+      await touch('touchStart', at(0).slice(0, 1)); await touch('touchStart', at(0));
+      for (let i = 1; i <= steps; i++) { await touch('touchMove', at(i / steps)); await sleep(16); }
+      await touch('touchEnd', []); await sleep(40); return view();
+    };
+    // a long sloppy drag, with the fingers drifting 45 px apart on the way
+    let v = await move(25, (t) => [[500 + 300 * t, 400 + 120 * t], [620 + 345 * t, 430 + 120 * t]]);
+    assert.equal(v.z, 100, 'dragging left the zoom alone'); near(v.x, 322, 12, 'and followed the fingers across'); near(v.y, 120, 8, 'and down');
+    v = await move(4, (t) => [[700 - 250 * t, 500], [800 - 250 * t, 560]]); assert.equal(v.z, 100, 'a quick flick too');
+    v = await move(15, (t) => [[600 - 100 * t, 500], [700 + 100 * t, 500]]); near(v.z, 225, 30, 'a pinch zooms, less the little it takes to tell it from a drag');
+    v = await move(60, (t) => [[550 + 60 * t, 500], [750 - 60 * t, 500]]); assert.ok(v.z < 200, 'so does a slow one');
+    const z = v.z; v = await move(15, (t) => [[600, 500], [700 + 150 * t, 500]]); assert.ok(v.z > z * 1.5, 'and one with the thumb held still');
+    assert.equal(await p.run('quantelish.doc.undoStack.length'), 0, 'none of it painted');
+  },
+
+  async 'an imported image sets the size of the page'(p) {
+    await tab(p, 'picture');
+    const bring = async (w, h, name) => {
+      await p.run(`(async () => { const c = document.createElement('canvas'); c.width = ${w}; c.height = ${h}; const g = c.getContext('2d'); g.fillStyle = '#2048c8'; g.fillRect(0, 0, ${w}, ${h}); g.fillStyle = '#f4d030'; g.fillRect(${w} / 2, 0, ${w}, ${h});
+        const t = new DataTransfer(); t.items.add(new File([await new Promise((r) => c.toBlob(r))], '${name}.png', { type: 'image/png' })); const f = document.querySelector('#file'); f.files = t.files; f.dispatchEvent(new Event('change')); })()`);
+      await p.until(`quantelish.doc.meta.dirty && document.querySelector('#docname').textContent === '${name}'`, 'the import');
+      return p.run('[quantelish.doc.w, quantelish.doc.h]');
+    };
+    assert.deepEqual(await bring(300, 200, 'small'), [300, 200]); assert.equal(await value(p, 'zoom'), '100%', 'a small one at its real size');
+    assert.deepEqual([await pixel(p, 10, 10), await pixel(p, 290, 190)], [[32, 72, 200, 255], [244, 208, 48, 255]], 'edge to edge');
+    // the restore brush goes back to the image, not to bare paper
+    await stroke(p, 'paint', { r: 220, g: 30, b: 30 }, [[10, 100], [290, 100]]); await stroke(p, 'restore', BLUE, [[10, 100], [290, 100]], { size: 90 });
+    assert.deepEqual(await pixel(p, 50, 100), [32, 72, 200, 255]);
+    await act(p, 'save'); await p.until('quantelish.file?.count === 1', 'a save that needs no name'); assert.equal(await p.run('quantelish.file.w'), 300);
+    assert.deepEqual(await bring(4032, 3024, 'photo'), [4032, 3024], 'a 12-megapixel photo comes in whole');
+    await act(p, 'new'); await answer(p, 'alt'); await p.until(`quantelish.doc.w === 2732`, 'a new picture to be screen-sized again');
+    await bring(6000, 4000, 'huge').then(([w, h]) => { assert.ok(w * h <= 12.7e6); near(w / h, 1.5, 0.002, 'the shape of a scaled one'); });
+  },
+
+  async 'the about screen opens from the badge and closes every way'(p) {
+    const open = () => p.run(`document.querySelector('#about').open`);
+    for (const leave of [() => p.click('#about [data-close]'), () => p.clickAt(20, 500), () => p.cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })]) {
+      await p.click('.badge'); assert.ok(await open()); await leave(); await sleep(60); assert.ok(!(await open()), 'closed');
+    }
+    await p.click('.badge');
+    await p.cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '4', code: 'Digit4' }); assert.equal(await p.run('quantelish.state.tool'), 'paint', 'shortcuts rest while it is open');
+    const { version } = JSON.parse(await (await import('node:fs/promises')).readFile(new URL('../package.json', import.meta.url), 'utf8'));
+    assert.ok(`Version ${version}`.startsWith(await p.run(`document.querySelector('#about .version').textContent`)), 'the version matches package.json');
+    for (const [w, h] of [[1194, 834], [834, 1194], [390, 800]]) { await p.size(w, h);
+      const r = await p.run(`(() => { const r = document.querySelector('#about .card').getBoundingClientRect(); return [r.left, r.top, innerWidth - r.right, innerHeight - r.bottom]; })()`); assert.ok(r.every((v) => v >= 0), `fits ${w} x ${h}: ${r}`); }
+    assert.equal(await p.run('quantelish.doc.undoStack.length'), 0, 'nothing was painted behind it');
+  },
+
   async 'zoom: 1% to 1000% with 100% in the middle'(p) {
     const fill = () => p.run(`parseFloat(document.querySelector('.zoom').style.getPropertyValue('--p'))`);
     assert.equal(await value(p, 'zoom'), '100%'); assert.equal(await fill(), 50);

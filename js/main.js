@@ -391,10 +391,10 @@ function startPicture(w, h) {
   doc.reset(w, h); storeRev = 0;
   sizeStage(); fit();
 }
-function newPicture(name = '') {
+function newPicture(name = '', size = pageSize()) {
   file = null; suggested = name; listing = '';
   state.fileId = null; save();
-  startPicture(...pageSize());
+  startPicture(...size);
   renderPanel();
 }
 async function openFile(id) {
@@ -584,6 +584,32 @@ function abortActive() {
   active = null;
 }
 
+// Two fingers move the picture. They zoom as well only once they clearly mean to: fingers
+// drift apart and together during any drag, so the change in the gap between them has to beat
+// the distance they've travelled. From then until they lift, they do both.
+const grip = (zoom) => ({ kind: 'gesture', zoom, f0: gestureFrame(), s0: view.s, tx0: view.tx, ty0: view.ty, trail: [] });
+function meansZoom({ f0, trail }, f) {
+  const now = performance.now();
+  trail.push({ ...f, t: now });
+  while (trail.length > 2 && now - trail[0].t > 180) trail.shift();
+  const since = (a) => [Math.abs(f.d - a.d), Math.hypot(f.cx - a.cx, f.cy - a.cy)];
+  const [gap, way] = since(trail[0]), [gapAll, wayAll] = since(f0);
+  return (gap > 14 && gap > way * 1.2) // a pinch just now, even in the middle of a long drag
+    || (gapAll > 28 && gapAll > wayAll * 1.5); // or a slow one
+}
+function moveGesture() {
+  if (active?.kind !== 'gesture') return;
+  active.raf = 0;
+  if (touches.size < 2) return;
+  const f = gestureFrame();
+  if (!active.zoom && meansZoom(active, f)) active = grip(true); // start from here, so nothing jumps
+  const { f0, s0, tx0, ty0, zoom } = active;
+  const s = zoom ? clamp(s0 * (f.d / f0.d), ZOOM_MIN / DPR, ZOOM_MAX / DPR) : s0;
+  const dx = (f0.cx - tx0) / s0, dy = (f0.cy - ty0) / s0;
+  Object.assign(view, { s, tx: f.cx - dx * s, ty: f.cy - dy * s, fitted: false });
+  applyView();
+}
+
 function gestureFrame() {
   const [p, q] = [...touches.values()];
   return { cx: (p.x + q.x) / 2, cy: (p.y + q.y) / 2, d: Math.hypot(p.x - q.x, p.y - q.y) || 1 };
@@ -601,8 +627,7 @@ viewport.addEventListener('pointerdown', (e) => {
     touches.set(e.pointerId, localXY(e));
     if (touches.size === 2) {
       if (active && active.kind !== 'gesture') abortActive();
-      const f = gestureFrame();
-      active = { kind: 'gesture', f0: f, s0: view.s, tx0: view.tx, ty0: view.ty };
+      active = grip(false);
       return;
     }
     if (touches.size > 2 || active) return;
@@ -638,12 +663,8 @@ viewport.addEventListener('pointermove', (e) => {
   if (e.pointerType === 'touch' && touches.has(e.pointerId)) touches.set(e.pointerId, localXY(e));
   if (!active) return;
   if (active.kind === 'gesture') {
-    if (touches.size < 2) return;
-    const f = gestureFrame(), f0 = active.f0;
-    const s = clamp(active.s0 * (f.d / f0.d), ZOOM_MIN / DPR, ZOOM_MAX / DPR);
-    const dx = (f0.cx - active.tx0) / active.s0, dy = (f0.cy - active.ty0) / active.s0;
-    Object.assign(view, { s, tx: f.cx - dx * s, ty: f.cy - dy * s, fitted: false });
-    applyView();
+    // once a frame, when both fingers have reported: one at a time, a drag looks like a pinch
+    active.raf ||= requestAnimationFrame(moveGesture);
     return;
   }
   if (e.pointerId !== active.id) return;
@@ -847,7 +868,8 @@ function drawPreview() {
   drawThumb();
   const box = $('#detail .preview');
   if (!box) return;
-  const r = box.getBoundingClientRect(), w = Math.round(r.width * DPR), h = Math.round(r.height * DPR);
+  const res = state.tool === 'smudge' ? DPR / 2 : DPR; // smudge is slow to draw, and soft anyway
+  const r = box.getBoundingClientRect(), w = Math.round(r.width * res), h = Math.round(r.height * res);
   if (!preview || preview.w !== w || preview.h !== h) {
     box.querySelectorAll('canvas').forEach((c) => c.remove());
     preview = new Surface(box, w, h, { history: false });
@@ -858,9 +880,9 @@ function drawPreview() {
   preview.wipe();
   g.fillStyle = grad; g.fillRect(0, 0, w, h);
   g.fillStyle = '#1a1a1a';
-  for (let i = 1; i < 4; i++) g.fillRect(Math.round((w * i) / 4), 0, Math.max(2, DPR * 2), h);
-  const b = brush(), m = 18 * DPR;
-  b.size = Math.min(b.size * DPR * view.s, h * 0.6);
+  for (let i = 1; i < 4; i++) g.fillRect(Math.round((w * i) / 4), 0, Math.max(2, res * 2), h);
+  const b = brush(), m = 18 * res;
+  b.size = Math.min(b.size * DPR * view.s * (res / DPR), h * 0.6);
   const N = 90, pts = [];
   for (let i = 0; i <= N; i++) {
     const t = i / N;
@@ -886,7 +908,15 @@ function drawPreview() {
   for (const p of pts.slice(1)) preview.strokeTo(p);
   preview.endStroke();
 }
-const queuePreview = () => { if (!previewQueued) { previewQueued = true; requestAnimationFrame(drawPreview); } };
+// Redraw at the next frame. If it was slow last time, leave a gap first, so that it keeps out of
+// the way of whatever is being dragged; it still catches up with the latest settings.
+let previewCost = 0;
+function queuePreview() {
+  if (previewQueued) return;
+  previewQueued = true;
+  const draw = () => requestAnimationFrame(() => { const t = performance.now(); drawPreview(); previewCost = performance.now() - t; });
+  if (previewCost > 6) setTimeout(draw, Math.min(250, previewCost * 5)); else draw();
+}
 
 function showVal(el) {
   const v = VALS[el.dataset.val], x = v.get();
@@ -1068,6 +1098,7 @@ $('#panel').addEventListener('focusin', (e) => {
   }, { once: true });
 });
 
+const IMPORT_AREA = 12.6e6, IMPORT_SIDE = 8192; // takes a 12-megapixel photo whole
 const fileInput = $('#file');
 fileInput.addEventListener('change', async () => {
   const f = fileInput.files[0];
@@ -1076,9 +1107,17 @@ fileInput.addEventListener('change', async () => {
   let img;
   try { img = await createImageBitmap(f); } catch { flash("That image couldn't be read"); return; }
   if (!(await settle())) return;
-  newPicture(f.name.replace(/\.[^.]+$/, ''));
-  const k = Math.min(doc.w / img.width, doc.h / img.height), w = img.width * k, h = img.height * k;
-  doc.edit((g) => g.drawImage(img, (doc.w - w) / 2, (doc.h - h) / 2, w, h));
+  // the page is the image's own size, unless that's more than an iPad can paint on
+  const k = Math.min(1, Math.sqrt(IMPORT_AREA / (img.width * img.height)), IMPORT_SIDE / Math.max(img.width, img.height));
+  newPicture(f.name.replace(/\.[^.]+$/, ''), [img.width, img.height].map((n) => Math.max(1, Math.round(n * k))));
+  if (view.s * DPR > 1) { zoomTo(1 / DPR); view.fitted = true; } // a small one is shown at its real size
+  doc.bctx.imageSmoothingQuality = 'high';
+  doc.bctx.drawImage(img, 0, 0, doc.w, doc.h);
+  img.close();
+  doc.store = doc.copy(); // the restore brush goes back to the image as it came in
+  doc.meta = { rev: 0, dirty: true };
+  draftSoon(); refresh();
+  if (k < 1) flash(`Scaled to ${doc.w} × ${doc.h}. The original is too big to paint on.`);
 });
 
 // Export the picture as a PNG. On an iPad this is the share sheet (Save Image, Save to Files…),
@@ -1143,6 +1182,7 @@ function act(a) {
     case 'palette': palette.toggle(); break;
     case 'back': stepColour(-1); break;
     case 'fwd': stepColour(1); break;
+    case 'about': showAbout(); break;
     case 'system': {
       state.system = SYSTEM_ORDER[(SYSTEM_ORDER.indexOf(state.system) + 1) % SYSTEM_ORDER.length];
       syncComponents(); save(); renderPanel();
@@ -1198,6 +1238,37 @@ function confirmModal({ title, body, ok = 'OK', cancel = 'Cancel', alt = '', inp
   });
 }
 
+// ----- about -----
+const VERSION = '0.1';
+const ABOUT = {
+  'With your fingers': [
+    ['Two fingers', 'move the picture; pinch to zoom'],
+    ['Two fingers on the menu or mixing area', 'slide it sideways'],
+    ['Drag a green field', 'change its value; tap its ends to step'],
+    ['Double-tap the zoom number', 'fit the picture to the window'],
+    ['Tap the mixing area', 'take that colour; drag to paint and mix'],
+    ['Touch the picture with the palette open', 'take a colour from it'],
+    ['Hold a swatch', 'store the current colour there'],
+    ['After using a Pencil', 'one finger moves the picture'],
+  ],
+  'With a keyboard': [
+    ['1 – 8', 'tools'], ['[ ]', 'brush size'], ['P', 'palette'], ['X, ⇧X', 'previous, next colour'],
+    ['+ − 0', 'zoom in, out, fit'], ['Space-drag', 'move the picture'],
+    ['⇧ or ⌥ with a shape', 'square or 45°; from the centre'], ['⌘Z, ⇧⌘Z', 'undo, redo'], ['⌘S', 'save a revision'],
+  ],
+};
+function showAbout() {
+  const d = $('#about');
+  $('.version', d).textContent = `Version ${VERSION}`;
+  $('.how', d).innerHTML = Object.entries(ABOUT).map(([title, rows]) =>
+    `<section><h3>${title}</h3><dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></section>`).join('');
+  d.showModal();
+  $('.how', d).scrollTop = 0;
+}
+$('#about').addEventListener('click', (e) => {
+  if (e.target === e.currentTarget || e.target.closest('[data-close]')) e.currentTarget.close();
+});
+
 function flash(msg) {
   const f = $('#flash');
   f.textContent = msg; f.classList.add('show');
@@ -1208,6 +1279,7 @@ function flash(msg) {
 
 addEventListener('keydown', (e) => {
   shiftDown = e.shiftKey; altDown = e.altKey;
+  if ($('#about').open) return; // it handles Escape itself
   if (e.target.closest?.('input,textarea')) return;
   const k = e.key.toLowerCase();
   if ((e.metaKey || e.ctrlKey) && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
@@ -1243,4 +1315,4 @@ fit();
 if (state.fileId) openFile(state.fileId); else recoverNew(); // carry on where we left off
 addEventListener('resize', () => { clearStatusBar(); if (view.fitted) fit(); if (palette.open) palette.ensureMix(); queuePreview(); });
 
-window.quantelish = { state, doc, view, palette, get file() { return file; } }; // for poking at from the console
+window.quantelish = { state, doc, view, palette, get file() { return file; }, get busy() { return !!(working || session); } }; // for poking at from the console

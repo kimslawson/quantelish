@@ -66,7 +66,7 @@ export async function launch(root) {
     };
     const size = async (w, h = height) => { await cdp('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 2, mobile: false }); await sleep(150); };
     const mouse = (type, x, y) => cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
-    const open = async () => { await cdp('Page.navigate', { url }); await until(`document.readyState === 'complete' && !!window.quantelish`, 'the app to start'); };
+    const open = async () => { await cdp('Page.navigate', { url }); await until(`document.readyState === 'complete' && !!window.quantelish && !quantelish.busy`, 'the app to start'); };
     const p = {
       errors, run, until, size, open, cdp,
       async drag(...pts) {

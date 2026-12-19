@@ -52,6 +52,22 @@
     </div>
   </div>
 
+  <dialog id="about" aria-labelledby="about-name">
+    <div class="card">
+      <header>
+        <img src="icons/icon.svg" width="112" height="112" alt="">
+        <h2 id="about-name">Quantelish</h2>
+        <p class="version"></p>
+        <p>Made by Kim Slawson</p>
+        <p>A touch-first paint app modelled on the Quantel Paintbox, the workstation that painted television in the 1980s.</p>
+        <p class="fine">A personal tribute, not affiliated with or endorsed by Quantel or its successors.</p>
+        <p class="fine"><a href="https://github.com/kimslawson/quantelish" target="_blank" rel="noopener">Source on GitHub</a></p>
+        <button type="button" class="cell" data-close>close</button>
+      </header>
+      <div class="how scrolls"></div>
+    </div>
+  </dialog>
+
   <input type="file" id="file" accept="image/*" hidden>
   <script type="module" src="js/main.js"></script>
 </body>
