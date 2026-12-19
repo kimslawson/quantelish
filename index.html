@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#d9d9d9">
+<title>Quantelish</title>
+<meta name="claude:search" content="A touch-first paint program styled after classic broadcast paint workstations. Pick tools from a grey hierarchical menu panel with red, green and blue command blocks, mix colours by painting in a palette strip, mix colours digitally or like real pigment, switch between HSB, HWB, CMYK and OKLCH sliders, and draw freehand or with lines, rectangles and ellipses. Files are versioned: each save adds a revision, and a slider scrubs through them on the artboard. Works with Apple Pencil pressure, pinch zoom and undo.">
+<link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="icons/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <header id="panel">
+    <nav id="cats" class="sec"></nav>
+    <div id="midframe"><div id="mid">
+    <section id="sub" class="sec" hidden></section>
+    <section id="cmds" class="sec grid"></section>
+    <section id="detail" class="sec"></section>
+    </div></div>
+    <section id="persist" class="sec">
+      <button type="button" class="cell" id="undo" data-act="undo" aria-label="undo"><svg viewBox="0 0 20 20"><path d="M7 4 3 8l4 4M3.5 8H12a5 5 0 0 1 0 10H9"/></svg></button>
+      <button type="button" class="cell" id="redo" data-act="redo" aria-label="redo"><svg viewBox="0 0 20 20"><path d="m13 4 4 4-4 4M16.5 8H8a5 5 0 0 0 0 10h3"/></svg></button>
+      <button type="button" class="cell special" data-act="palette">palette</button>
+      <div class="cell val zoom" data-val="zoom" title="drag to zoom, double-click to fit"><span class="step">−</span><span class="num"></span><span class="step">+</span></div>
+      <button type="button" class="cell" data-act="flip">menu ⇅</button>
+    </section>
+    <div id="brand">
+      <h1>QUANTELISH</h1>
+      <div class="who"><button type="button" id="swatch" data-act="palette" aria-label="current colour"></button><div><b id="docname"></b><span id="docinfo"></span></div></div>
+    </div>
+  </header>
+
+  <main id="viewport">
+    <div id="stage"></div>
+    <div id="ring"></div>
+    <div id="palette"></div>
+    <div id="flash"></div>
+    <div id="savesheet"><figure><img alt="your picture"><figcaption>Press and hold the picture (or right-click it) to save it. Tap outside to close.</figcaption></figure></div>
+  </main>
+
+  <div id="modal" role="dialog" aria-modal="true">
+    <div class="box">
+      <h2></h2>
+      <p></p>
+      <input type="text" aria-label="File name" maxlength="80" autocomplete="off" spellcheck="false">
+      <div class="btns"><button type="button" class="cell" data-m="cancel"></button><button type="button" class="cell" data-m="alt"></button><button type="button" class="cell on" data-m="ok"></button></div>
+    </div>
+  </div>
+
+  <input type="file" id="file" accept="image/*" hidden>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+{
+  "name": "quantelish",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "python3 -m http.server 8765",
+    "test": "node tests/smoke.js"
+  }
+}

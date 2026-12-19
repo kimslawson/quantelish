@@ -1,0 +1,71 @@
+// "Pigment mix": colours mixed the way paint mixes, so blue + yellow makes green.
+//
+// Each colour is turned into a smooth reflectance curve over 12 bands of the spectrum
+// (short → long wavelengths), built from three overlapping curves, one per linear-RGB
+// primary, that add up to 1 (so white reflects everything and black nothing).
+// Mixing takes the weighted geometric mean of the two curves, as subtractive pigments do,
+// and the result is projected back onto the three curves to get RGB.
+// Because the curves overlap, blue's and yellow's reflectances meet in the green bands.
+
+const B = [1, 1, 0.97, 0.85, 0.55, 0.25, 0.08, 0.02, 0, 0, 0, 0];
+const G = [0, 0, 0.03, 0.15, 0.45, 0.73, 0.87, 0.78, 0.4, 0.12, 0.03, 0];
+const R = B.map((b, i) => 1 - b - G[i]);
+const N = B.length;
+const BASIS = [R, G, B];
+const EPS = 1e-3;
+
+// inverse Gram matrix, to project a reflectance curve back onto the basis
+const GINV = (() => {
+  const m = BASIS.map((p) => BASIS.map((q) => p.reduce((s, v, i) => s + v * q[i], 0)));
+  const [[a, b, c], [d, e, f], [g, h, k]] = m;
+  const A = e * k - f * h, Bc = -(d * k - f * g), C = d * h - e * g;
+  const det = a * A + b * Bc + c * C;
+  return [
+    [A / det, -(b * k - c * h) / det, (b * f - c * e) / det],
+    [Bc / det, (a * k - c * g) / det, -(a * f - c * d) / det],
+    [C / det, -(a * h - b * g) / det, (a * e - b * d) / det],
+  ];
+})();
+
+const LIN = new Float64Array(256).map((_, i) => {
+  const c = i / 255;
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+});
+// linear → sRGB 0–255, looked up on sqrt(x) so the darks keep their precision
+const ENC = new Float64Array(4097).map((_, i) => {
+  const x = (i / 4096) ** 2;
+  return 255 * (x <= 0.0031308 ? 12.92 * x : 1.055 * x ** (1 / 2.4) - 0.055);
+});
+const enc = (x) => (x <= 0 ? 0 : x >= 1 ? 255 : ENC[(Math.sqrt(x) * 4096 + 0.5) | 0]);
+
+// A mixing space turns a colour into a vector whose plain weighted average is the mix.
+// Pigment averages log-reflectance (a geometric mean of reflectances); digital averages RGB.
+export const PIGMENT = {
+  n: N,
+  to(r, g, b, out, o = 0) {
+    const lr = LIN[r], lg = LIN[g], lb = LIN[b];
+    for (let i = 0; i < N; i++) out[o + i] = Math.log(Math.max(EPS, lr * R[i] + lg * G[i] + lb * B[i]));
+  },
+  from(v, out) {
+    let p0 = 0, p1 = 0, p2 = 0;
+    for (let i = 0; i < N; i++) {
+      const e = Math.exp(v[i]);
+      p0 += e * R[i]; p1 += e * G[i]; p2 += e * B[i];
+    }
+    for (let i = 0; i < 3; i++) out[i] = enc(GINV[i][0] * p0 + GINV[i][1] * p1 + GINV[i][2] * p2);
+  },
+};
+export const DIGITAL = {
+  n: 3,
+  to(r, g, b, out, o = 0) { out[o] = r; out[o + 1] = g; out[o + 2] = b; },
+  from(v, out) { out[0] = v[0]; out[1] = v[1]; out[2] = v[2]; },
+};
+
+// Mix `{r,g,b}` colours: t = 0 gives a, t = 1 gives b.
+export function pigmentMix(a, b, t) {
+  const A = new Float64Array(N), Z = new Float64Array(N), out = [0, 0, 0];
+  PIGMENT.to(a.r, a.g, a.b, A); PIGMENT.to(b.r, b.g, b.b, Z);
+  PIGMENT.from(A.map((v, i) => v + (Z[i] - v) * t), out);
+  const [r, g, bl] = out.map(Math.round);
+  return { r, g, b: bl };
+}

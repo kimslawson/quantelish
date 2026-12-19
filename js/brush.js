@@ -1,0 +1,602 @@
+// Dab-based brush engine. A Surface is a picture plus the layers needed to paint on it:
+//   base     – the picture itself: paint on transparent "paper" (shown white by the page)
+//   stroke   – the stroke in progress, for tools whose opacity must not build up within one stroke
+//   overlay  – rubber-band previews (shapes)
+// The same Surface drives the main picture, the palette's mixing area and the brush preview.
+//
+// Keeping bare paper apart from white paint matters to pigment mixing: paint covers paper,
+// but mixes with paint.
+
+import { clamp, toCss } from './colour.js';
+import { PIGMENT, DIGITAL } from './pigment.js';
+
+const TIP = 128;
+
+export function mkCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w));
+  c.height = Math.max(1, Math.round(h));
+  return c;
+}
+
+const cache = new Map();
+const memo = (key, fn) => (cache.has(key) ? cache.get(key) : (cache.set(key, fn()), cache.get(key)));
+
+// White-alpha brush tips; tinted per stroke.
+export function roundTip(soft) {
+  soft = Math.round(clamp(soft, 0, 1) * 20) / 20;
+  return memo('round' + soft, () => {
+    const c = mkCanvas(TIP, TIP), g = c.getContext('2d'), r = TIP / 2;
+    if (soft <= 0.02) {
+      g.fillStyle = '#fff';
+      g.beginPath(); g.arc(r, r, r - 0.5, 0, Math.PI * 2); g.fill();
+      return c;
+    }
+    const gr = g.createRadialGradient(r, r, 0, r, r, r), hard = 1 - soft;
+    gr.addColorStop(0, 'rgba(255,255,255,1)');
+    for (let i = 0; i <= 8; i++) {
+      const t = i / 8, a = 1 - t * t * (3 - 2 * t);
+      gr.addColorStop(hard + soft * t, `rgba(255,255,255,${a.toFixed(3)})`);
+    }
+    g.fillStyle = gr; g.fillRect(0, 0, TIP, TIP);
+    return c;
+  });
+}
+
+function airTip() {
+  return memo('air', () => {
+    const c = mkCanvas(TIP, TIP), g = c.getContext('2d'), r = TIP / 2;
+    const gr = g.createRadialGradient(r, r, 0, r, r, r);
+    for (let i = 0; i <= 12; i++) {
+      const t = i / 12;
+      gr.addColorStop(t, `rgba(255,255,255,${i === 12 ? 0 : Math.exp(-t * t * 5).toFixed(3)})`);
+    }
+    g.fillStyle = gr; g.fillRect(0, 0, TIP, TIP);
+    return c;
+  });
+}
+
+function chalkTips(soft) {
+  soft = Math.max(0.25, Math.round(soft * 10) / 10);
+  return memo('chalk' + soft, () => Array.from({ length: 6 }, () => {
+    const c = mkCanvas(TIP, TIP), g = c.getContext('2d');
+    const N = 40, n = mkCanvas(N, N), ng = n.getContext('2d'), id = ng.createImageData(N, N);
+    for (let i = 0; i < N * N; i++) {
+      const v = Math.random();
+      id.data[i * 4] = id.data[i * 4 + 1] = id.data[i * 4 + 2] = 255;
+      id.data[i * 4 + 3] = v < 0.42 ? 0 : Math.round(255 * Math.min(1, (v - 0.42) * 2.4));
+    }
+    ng.putImageData(id, 0, 0);
+    g.drawImage(n, 0, 0, TIP, TIP);
+    g.globalCompositeOperation = 'destination-in';
+    g.drawImage(roundTip(soft), 0, 0);
+    return c;
+  }));
+}
+
+function tint(tip, colour) {
+  const c = mkCanvas(tip.width, tip.height), g = c.getContext('2d');
+  g.fillStyle = toCss(colour); g.fillRect(0, 0, c.width, c.height);
+  g.globalCompositeOperation = 'destination-in';
+  g.drawImage(tip, 0, 0);
+  return c;
+}
+
+// Tools whose stroke is painted onto the stroke layer at full strength,
+// then laid onto the picture once at the stroke's opacity (no build-up).
+const LAYERED = new Set(['paint', 'chalk', 'pencil', 'wash', 'restore', 'eraser']);
+// Tools that lay down colour, and so can lay it down as pigment.
+const PIGMENTED = new Set(['paint', 'airbrush', 'chalk', 'pencil']);
+const SPACING = { paint: 0.1, pencil: 0.1, chalk: 0.18, wash: 0.12, restore: 0.1, eraser: 0.1, airbrush: 0.05, smudge: 0.1 };
+// How far one full-strength pigment stroke moves the paint under it toward the brush colour.
+const WETNESS = 0.55;
+const FLOW = 0.08;      // airbrush, per dab
+const SMEAR = 0.45;     // smudge: how strongly the carried paint is laid down, per dab
+const PICKUP = 0.4;     // smudge: how much the finger picks up, per dab
+const TILE = 256;      // reading pixels back for pigment and smudge
+const UNDO = 64;       // undo keeps only the squares of this size that a change touched
+
+const PAPER = { r: 255, g: 255, b: 255 };
+
+const lum = (r, g, b) => 0.3 * r + 0.59 * g + 0.11 * b;
+
+export class Surface {
+  constructor(container, w, h, opts = {}) {
+    this.w = Math.round(w); this.h = Math.round(h);
+    this.history = opts.history !== false;
+    this.budget = opts.budget || 160e6; // bytes of undo data; the oldest steps go when it's full
+    this.base = mkCanvas(this.w, this.h);
+    this.stroke = mkCanvas(this.w, this.h);
+    this.overlay = mkCanvas(this.w, this.h);
+    this.base.className = 's-base'; this.stroke.className = 's-stroke'; this.overlay.className = 's-overlay';
+    if (container) container.append(this.base, this.stroke, this.overlay);
+    this.bctx = this.base.getContext('2d');
+    this.sctx = this.stroke.getContext('2d');
+    this.octx = this.overlay.getContext('2d');
+    this.undoStack = []; this.redoStack = [];
+    this.store = null; // what the restore brush paints back; empty means bare paper
+    // which saved revision the picture is based on (0 = none), and whether it's been changed
+    // since. Undo and redo carry this along with the pixels.
+    this.meta = { rev: 0, dirty: false };
+    this.seq = 0; // counts every change
+    this.onchange = null;
+  }
+
+  // ----- helpers -----
+  wipe() { this.bctx.clearRect(0, 0, this.w, this.h); }
+  get before() {
+    if (!this._before) this._before = mkCanvas(this.w, this.h);
+    return this._before;
+  }
+  snapshot() {
+    const g = this.before.getContext('2d');
+    g.clearRect(0, 0, this.w, this.h);
+    g.drawImage(this.base, 0, 0);
+  }
+  getStore() {
+    if (!this.store) this.store = mkCanvas(this.w, this.h);
+    return this.store;
+  }
+  copy() {
+    const c = mkCanvas(this.w, this.h);
+    c.getContext('2d').drawImage(this.base, 0, 0);
+    return c;
+  }
+  // Put up a saved picture without touching the undo history.
+  show(img) { this.wipe(); this.bctx.drawImage(img, 0, 0); }
+  // The picture as seen: paint on white paper.
+  flatten() {
+    const c = mkCanvas(this.w, this.h), g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, this.w, this.h);
+    g.drawImage(this.base, 0, 0);
+    return c;
+  }
+  // Whole-pixel rectangle inside the picture, or null.
+  clip([x0, y0, x1, y1]) {
+    const x = clamp(Math.floor(x0), 0, this.w), y = clamp(Math.floor(y0), 0, this.h);
+    const w = clamp(Math.ceil(x1), 0, this.w) - x, h = clamp(Math.ceil(y1), 0, this.h) - y;
+    return w > 0 && h > 0 ? { x, y, w, h } : null;
+  }
+  grow(x0, y0, x1, y1) {
+    for (const b of [this.bbox, this.dirty]) {
+      if (x0 < b[0]) b[0] = x0; if (y0 < b[1]) b[1] = y0;
+      if (x1 > b[2]) b[2] = x1; if (y1 > b[3]) b[3] = y1;
+    }
+    if (this.history) this.touch(this.clip([x0, y0, x1, y1]));
+  }
+
+  // ----- undo storage -----
+  // A step is a list of squares holding what was there before. A square of one colour, bare
+  // paper above all, is kept as that one colour, so most of a picture costs next to nothing.
+  touch(r) {
+    if (!r) return;
+    const cols = Math.ceil(this.w / UNDO);
+    for (let ty = (r.y / UNDO) | 0; ty * UNDO < r.y + r.h; ty++)
+      for (let tx = (r.x / UNDO) | 0; tx * UNDO < r.x + r.w; tx++) this.touched.add(ty * cols + tx);
+  }
+  grab(ctx, tiles) {
+    const cols = Math.ceil(this.w / UNDO), at = tiles.map((t) => [(t % cols) * UNDO, Math.floor(t / cols) * UNDO]);
+    const x0 = Math.min(...at.map((p) => p[0])), y0 = Math.min(...at.map((p) => p[1]));
+    const x1 = Math.min(this.w, Math.max(...at.map((p) => p[0])) + UNDO), y1 = Math.min(this.h, Math.max(...at.map((p) => p[1])) + UNDO);
+    const W = x1 - x0, all = new Uint32Array(ctx.getImageData(x0, y0, W, y1 - y0).data.buffer);
+    let bytes = 0;
+    const px = at.map(([x, y]) => {
+      const w = Math.min(UNDO, this.w - x), h = Math.min(UNDO, this.h - y), one = all[(y - y0) * W + x - x0];
+      const out = new Uint32Array(w * h);
+      let flat = true;
+      for (let j = 0; j < h; j++) {
+        const o = (y - y0 + j) * W + x - x0, row = all.subarray(o, o + w);
+        if (flat) for (let i = 0; i < w; i++) if (row[i] !== one) { flat = false; break; }
+        out.set(row, j * w);
+      }
+      bytes += flat ? 8 : out.byteLength;
+      return flat ? one : out;
+    });
+    return { tiles, px, bytes };
+  }
+  putBack({ tiles, px }) {
+    const cols = Math.ceil(this.w / UNDO);
+    tiles.forEach((t, i) => {
+      const x = (t % cols) * UNDO, y = Math.floor(t / cols) * UNDO, w = Math.min(UNDO, this.w - x), h = Math.min(UNDO, this.h - y);
+      if (px[i] === 0) { this.bctx.clearRect(x, y, w, h); return; }
+      const data = typeof px[i] === 'number' ? new Uint32Array(w * h).fill(px[i]) : px[i];
+      this.bctx.putImageData(new ImageData(new Uint8ClampedArray(data.buffer), w, h), x, y);
+    });
+  }
+  // bytes held by undo and redo together
+  get undoBytes() { return [...this.undoStack, ...this.redoStack].reduce((n, e) => n + e.bytes, 0); }
+
+  pick(x, y, rad = 1) {
+    x = Math.round(x); y = Math.round(y);
+    const x0 = clamp(x - rad, 0, this.w - 1), y0 = clamp(y - rad, 0, this.h - 1);
+    const x1 = clamp(x + rad, 0, this.w - 1), y1 = clamp(y + rad, 0, this.h - 1);
+    const d = this.bctx.getImageData(x0, y0, x1 - x0 + 1, y1 - y0 + 1).data;
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const a = d[i + 3] / 255, p = 255 * (1 - a);
+      r += d[i] * a + p; g += d[i + 1] * a + p; b += d[i + 2] * a + p; n++;
+    }
+    return { r: Math.round(r / n), g: Math.round(g / n), b: Math.round(b / n) };
+  }
+
+  // ----- strokes -----
+  // brush: { tool, size, opacity 0–1, softness 0–1, colour, pressureSize, pressureOpacity, pigment }
+  // point: { x, y, pressure 0–1 }
+  start(brush) {
+    this.b = brush;
+    this.bbox = [Infinity, Infinity, -Infinity, -Infinity];
+    this.dirty = [...this.bbox];
+    this.touched = new Set();
+    this.snapshot();
+    this.pig = !!brush.pigment && PIGMENTED.has(brush.tool);
+    this.layered = !this.pig && LAYERED.has(brush.tool);
+    if (this.pig) {
+      if (!this.cov) this.cov = mkCanvas(this.w, this.h).getContext('2d', { willReadFrequently: true });
+      this.load = new Float64Array(PIGMENT.n);
+      PIGMENT.to(brush.colour.r, brush.colour.g, brush.colour.b, this.load);
+    }
+    if (this.pig || brush.tool === 'smudge') this.openPixels();
+  }
+
+  beginStroke(brush, p) {
+    this.start(brush);
+    const tool = brush.tool, col = brush.colour;
+    if (tool === 'airbrush') this.tip = tint(airTip(), col);
+    else if (tool === 'chalk') this.tips = chalkTips(brush.softness).map((t) => tint(t, col));
+    else if (tool === 'eraser') this.tip = tint(roundTip(brush.softness), PAPER); // looks like paper until it's committed
+    else if (tool === 'pencil') this.tip = tint(roundTip(0), col);
+    else if (tool === 'restore') {
+      this.tip = roundTip(brush.softness);
+      if (!this.mask) this.mask = mkCanvas(this.w, this.h);
+      this.mask.getContext('2d').clearRect(0, 0, this.w, this.h);
+    } else if (tool === 'smudge') this.startSmudge(p);
+    else this.tip = tint(roundTip(brush.softness), col);
+
+    if (this.layered) {
+      this.stroke.style.opacity = brush.opacity;
+      this.stroke.style.mixBlendMode = tool === 'wash' ? 'color' : 'normal';
+    }
+    this.last = p; this.leftover = 0;
+    this.dab(p);
+    this.schedule();
+  }
+
+  spacing(p) {
+    const b = this.b, pr = clamp(p.pressure ?? 1, 0.02, 1);
+    const d = b.tool === 'smudge' ? this.smD : b.size * (b.pressureSize ? 0.12 + 0.88 * pr : 1);
+    return Math.max(0.5, d * SPACING[b.tool]);
+  }
+
+  strokeTo(p) {
+    if (!this.b) return;
+    const L = this.last, dx = p.x - L.x, dy = p.y - L.y, dist = Math.hypot(dx, dy);
+    if (dist < 1e-3) { this.last = { ...L, pressure: p.pressure }; return; }
+    const sp = this.spacing(p);
+    let at = Math.max(0, sp - this.leftover);
+    while (at <= dist) {
+      const t = at / dist;
+      this.dab({ x: L.x + dx * t, y: L.y + dy * t, pressure: L.pressure + (p.pressure - L.pressure) * t });
+      at += sp;
+    }
+    this.leftover = dist - (at - sp);
+    this.last = p;
+    this.schedule();
+  }
+
+  dab(p) {
+    const b = this.b, pr = clamp(p.pressure ?? 1, 0.02, 1);
+    let d = Math.max(1, b.size * (b.pressureSize ? 0.12 + 0.88 * pr : 1));
+    const a = b.pressureOpacity ? pr : 1;
+    const x = p.x - d / 2, y = p.y - d / 2;
+    // in pigment mode the dabs only build up coverage; flush() mixes the paint
+    const g = this.pig ? this.cov : this.layered ? this.sctx : this.bctx;
+    switch (b.tool) {
+      case 'airbrush':
+        g.globalAlpha = FLOW * a * b.opacity;
+        g.drawImage(this.tip, x, y, d, d);
+        g.globalAlpha = 1;
+        break;
+      case 'smudge':
+        d = this.smD;
+        this.smudgeDab(p, a);
+        break;
+      case 'restore': {
+        const m = this.mask.getContext('2d');
+        m.globalAlpha = a; m.drawImage(this.tip, x, y, d, d);
+        this.refreshRestore(x, y, d);
+        break;
+      }
+      case 'chalk': {
+        const t = this.tips[(Math.random() * this.tips.length) | 0];
+        g.save(); g.globalAlpha = a; g.translate(p.x, p.y); g.rotate(Math.random() * Math.PI * 2);
+        g.drawImage(t, -d / 2, -d / 2, d, d);
+        g.restore();
+        break;
+      }
+      default:
+        g.globalAlpha = a; g.drawImage(this.tip, x, y, d, d); g.globalAlpha = 1;
+    }
+    this.grow(p.x - d / 2 - 2, p.y - d / 2 - 2, p.x + d / 2 + 2, p.y + d / 2 + 2);
+  }
+
+  // ----- per-pixel work (pigment strokes and smudge) -----
+  // `px` is a CPU copy of the picture as it was before the stroke, read a tile at a time as
+  // the brush reaches it; reading the whole picture back for every stroke would be slow.
+  openPixels() {
+    if (!this.px) { this.px = new ImageData(this.w, this.h); this.cols = Math.ceil(this.w / TILE); }
+    this.have = new Uint8Array(this.cols * Math.ceil(this.h / TILE));
+  }
+  ensure({ x, y, w, h }) {
+    const src = this.before.getContext('2d'), D = this.px.data, W = this.w;
+    for (let ty = (y / TILE) | 0; ty * TILE < y + h; ty++) {
+      for (let tx = (x / TILE) | 0; tx * TILE < x + w; tx++) {
+        const t = ty * this.cols + tx;
+        if (this.have[t]) continue;
+        this.have[t] = 1;
+        const X = tx * TILE, Y = ty * TILE, tw = Math.min(TILE, W - X), th = Math.min(TILE, this.h - Y);
+        const d = src.getImageData(X, Y, tw, th).data;
+        for (let j = 0; j < th; j++) D.set(d.subarray(j * tw * 4, (j + 1) * tw * 4), ((Y + j) * W + X) * 4);
+      }
+    }
+  }
+
+  // Show pending per-pixel work once per frame, however many pointer events arrive.
+  schedule() {
+    if (this.raf || !(this.pig || this.b.tool === 'smudge')) return;
+    this.raf = requestAnimationFrame(() => { this.raf = 0; this.flush(); });
+  }
+  flush() {
+    cancelAnimationFrame(this.raf); this.raf = 0;
+    const r = this.b && this.clip(this.dirty);
+    if (!r) return;
+    this.dirty = [Infinity, Infinity, -Infinity, -Infinity];
+    if (this.pig) this.mixCoverage(r);
+    else if (this.b.tool === 'smudge') {
+      this.ensure(r); // the rectangle's margin may touch tiles no dab has read yet
+      this.bctx.putImageData(this.px, 0, 0, r.x, r.y, r.w, r.h);
+    }
+  }
+
+  // Remix a rectangle from the picture before the stroke and the stroke's coverage so far.
+  // On bare paper the paint simply covers; on paint it mixes as pigment.
+  mixCoverage(r) {
+    this.ensure(r);
+    const img = this.cov.getImageData(r.x, r.y, r.w, r.h), C = img.data, O = this.px.data;
+    const op = this.b.tool === 'airbrush' ? 1 : this.b.opacity; // the airbrush's opacity is in its flow
+    const { r: lr, g: lg, b: lb } = this.b.colour, L = this.load, n = PIGMENT.n;
+    const u = new Float64Array(n), v = new Float64Array(n), out = [0, 0, 0];
+    let seen = -1, seenW = -1;
+    for (let j = 0, q = 0; j < r.h; j++) {
+      let k = ((r.y + j) * this.w + r.x) * 4;
+      for (let i = 0; i < r.w; i++, q += 4, k += 4) {
+        const al = (C[q + 3] / 255) * op, R = O[k], G = O[k + 1], B = O[k + 2];
+        if (al === 0) { C[q] = R; C[q + 1] = G; C[q + 2] = B; C[q + 3] = O[k + 3]; continue; }
+        const A = O[k + 3] / 255, outA = A + al * (1 - A);
+        C[q + 3] = outA * 255;
+        if (A === 0) { C[q] = lr; C[q + 1] = lg; C[q + 2] = lb; continue; }
+        const w = (al * (1 - A) + al * WETNESS * A) / outA;
+        const c = (R << 16) | (G << 8) | B;
+        if (c !== seen || w !== seenW) {
+          if (c !== seen) PIGMENT.to(R, G, B, u);
+          seen = c; seenW = w;
+          for (let m = 0; m < n; m++) v[m] = u[m] + (L[m] - u[m]) * w;
+          PIGMENT.from(v, out);
+        }
+        C[q] = out[0]; C[q + 1] = out[1]; C[q + 2] = out[2];
+      }
+    }
+    this.bctx.putImageData(img, r.x, r.y);
+  }
+
+  // Smudge: the finger carries a patch of paint (as vectors in the mixing space, with its
+  // coverage), lays some down at each dab and picks some up.
+  startSmudge(p) {
+    const D = (this.smD = Math.max(2, Math.round(this.b.size)));
+    this.space = this.b.pigment ? PIGMENT : DIGITAL;
+    const n = this.space.n, soft = Math.max(0.5, this.b.softness), hard = 1 - soft;
+    this.smTip = new Float32Array(D * D);
+    this.carry = new Float32Array(D * D * n);
+    this.carryA = new Float32Array(D * D);
+    const x0 = Math.round(p.x - D / 2), y0 = Math.round(p.y - D / 2);
+    const r = this.clip([x0, y0, x0 + D, y0 + D]);
+    if (r) this.ensure(r);
+    const P = this.px.data;
+    for (let j = 0, i = 0; j < D; j++) {
+      for (let k = 0; k < D; k++, i++) {
+        const dist = Math.hypot(k + 0.5 - D / 2, j + 0.5 - D / 2) / (D / 2), t = clamp((dist - hard) / soft, 0, 1);
+        this.smTip[i] = 1 - t * t * (3 - 2 * t);
+        if (!r) continue;
+        // past the picture's edge, carry the edge pixel
+        const o = (clamp(y0 + j, r.y, r.y + r.h - 1) * this.w + clamp(x0 + k, r.x, r.x + r.w - 1)) * 4;
+        this.carryA[i] = P[o + 3] / 255;
+        this.space.to(P[o], P[o + 1], P[o + 2], this.carry, i * n);
+      }
+    }
+  }
+
+  smudgeDab(p, a) {
+    const D = this.smD, x0 = Math.round(p.x - D / 2), y0 = Math.round(p.y - D / 2);
+    const r = this.clip([x0, y0, x0 + D, y0 + D]);
+    if (!r) return;
+    this.ensure(r);
+    const { space, carry, carryA, smTip } = this, n = space.n, P = this.px.data, k0 = SMEAR * a * this.b.opacity;
+    const u = new Float64Array(n), v = new Float64Array(n), out = [0, 0, 0];
+    let seen = -1;
+    for (let Y = r.y; Y < r.y + r.h; Y++) {
+      for (let X = r.x; X < r.x + r.w; X++) {
+        const i = (Y - y0) * D + (X - x0), tip = smTip[i];
+        if (tip === 0) continue;
+        const o = (Y * this.w + X) * 4, s = tip * k0, A = P[o + 3] / 255, cA = carryA[i];
+        if (A === 0 && cA === 0) continue;
+        const c = (P[o] << 16) | (P[o + 1] << 8) | P[o + 2], ci = i * n;
+        if (c !== seen) { space.to(P[o], P[o + 1], P[o + 2], u); seen = c; }
+        const nA = A + (cA - A) * s, w = nA > 0 ? (cA * s) / nA : 0;
+        for (let m = 0; m < n; m++) v[m] = u[m] + (carry[ci + m] - u[m]) * w;
+        space.from(v, out);
+        P[o] = out[0]; P[o + 1] = out[1]; P[o + 2] = out[2]; P[o + 3] = nA * 255;
+        const pA = cA + (nA - cA) * PICKUP, pw = pA > 0 ? (nA * PICKUP) / pA : 0;
+        for (let m = 0; m < n; m++) carry[ci + m] += (v[m] - carry[ci + m]) * pw;
+        carryA[i] = pA;
+      }
+    }
+  }
+
+  // ----- restore -----
+  // While restoring, the stroke layer shows the stored picture on white paper through the mask.
+  refreshRestore(x, y, d) {
+    const r = this.clip([x - 1, y - 1, x + d + 1, y + d + 1]);
+    if (!r) return;
+    const t = mkCanvas(r.w, r.h), g = t.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, r.w, r.h);
+    g.drawImage(this.getStore(), -r.x, -r.y);
+    g.globalCompositeOperation = 'destination-in';
+    g.drawImage(this.mask, -r.x, -r.y);
+    this.sctx.clearRect(r.x, r.y, r.w, r.h);
+    this.sctx.drawImage(t, r.x, r.y);
+  }
+  // Committing swaps paint for the stored paint, so restored paper is bare paper again.
+  commitRestore(r) {
+    const t = mkCanvas(r.w, r.h), k = t.getContext('2d'), g = this.bctx;
+    k.drawImage(this.getStore(), -r.x, -r.y);
+    k.globalCompositeOperation = 'destination-in';
+    k.drawImage(this.mask, -r.x, -r.y);
+    g.save();
+    g.globalAlpha = this.b.opacity;
+    g.globalCompositeOperation = 'destination-out'; g.drawImage(this.mask, 0, 0);
+    g.globalCompositeOperation = 'lighter'; g.drawImage(t, r.x, r.y);
+    g.restore();
+  }
+
+  // ----- wash -----
+  // Give the paint the brush's hue and saturation, keeping its own lightness (the W3C
+  // "color" blend, as previewed) and its coverage, so bare paper stays bare.
+  commitWash(r) {
+    const img = this.before.getContext('2d').getImageData(r.x, r.y, r.w, r.h), P = img.data;
+    const S = this.sctx.getImageData(r.x, r.y, r.w, r.h).data;
+    const { r: cr, g: cg, b: cb } = this.b.colour, cl = lum(cr, cg, cb);
+    for (let i = 0; i < P.length; i += 4) {
+      const s = (S[i + 3] / 255) * this.b.opacity;
+      if (s === 0 || P[i + 3] === 0) continue;
+      const L = lum(P[i], P[i + 1], P[i + 2]), d = L - cl;
+      const c = [cr + d, cg + d, cb + d], lo = Math.min(...c), hi = Math.max(...c);
+      for (let k = 0; k < 3; k++) {
+        let v = c[k];
+        if (lo < 0) v = L + ((v - L) * L) / (L - lo);
+        if (hi > 255) v = L + ((v - L) * (255 - L)) / (hi - L);
+        P[i + k] += (v - P[i + k]) * s;
+      }
+    }
+    this.bctx.putImageData(img, r.x, r.y);
+  }
+
+  clearStroke() {
+    this.sctx.clearRect(0, 0, this.w, this.h);
+    this.stroke.style.opacity = 1;
+    this.stroke.style.mixBlendMode = 'normal';
+  }
+
+  finish() {
+    const r = this.clip(this.bbox);
+    if (this.layered) this.clearStroke();
+    if (this.pig && r) this.cov.clearRect(r.x, r.y, r.w, r.h);
+    cancelAnimationFrame(this.raf); this.raf = 0;
+    this.b = this.carry = this.carryA = null;
+  }
+
+  endStroke() {
+    const b = this.b;
+    if (!b) return;
+    const r = this.clip(this.bbox);
+    this.flush();
+    if (this.layered && r) {
+      if (b.tool === 'restore') this.commitRestore(r);
+      else if (b.tool === 'wash') this.commitWash(r);
+      else {
+        const g = this.bctx;
+        g.save();
+        g.globalAlpha = b.opacity;
+        if (b.tool === 'eraser') g.globalCompositeOperation = 'destination-out'; // back to bare paper
+        g.drawImage(this.stroke, 0, 0);
+        g.restore();
+      }
+    }
+    this.finish();
+    this.commit();
+  }
+
+  cancelStroke() {
+    if (!this.b) return;
+    if (!this.layered) {
+      const g = this.bctx;
+      g.save(); g.globalCompositeOperation = 'copy'; g.drawImage(this.before, 0, 0); g.restore();
+    }
+    this.finish();
+  }
+
+  // Fill a path with the brush's colour, or with the eraser clear it; path(g) traces it, rect bounds it.
+  fillPath(brush, path, rect) {
+    this.start({ ...brush, tool: 'paint', pigment: brush.pigment && brush.tool !== 'eraser' });
+    const g = this.pig ? this.cov : this.bctx;
+    g.save();
+    if (!this.pig) g.globalAlpha = brush.opacity;
+    if (brush.tool === 'eraser') g.globalCompositeOperation = 'destination-out';
+    g.fillStyle = toCss(brush.colour);
+    path(g); g.fill();
+    g.restore();
+    this.layered = false;
+    this.grow(...rect);
+    this.endStroke();
+  }
+
+  // ----- whole-picture edits, history -----
+  edit(fn, rect) {
+    this.snapshot();
+    const g = this.bctx;
+    g.save(); fn(g); g.restore();
+    this.touched = new Set();
+    this.commit(rect || [0, 0, this.w, this.h]);
+  }
+
+  // Record a change: the squares its strokes touched, or everything in rect.
+  commit(rect, meta = { ...this.meta, dirty: true }) {
+    if (this.history) {
+      if (rect) { this.touched = new Set(); this.touch(this.clip(rect)); }
+      if (this.touched.size) {
+        this.undoStack.push({ ...this.grab(this.before.getContext('2d'), [...this.touched]), meta: this.meta });
+        this.redoStack = [];
+        let bytes = this.undoBytes;
+        while (bytes > this.budget && this.undoStack.length > 1) bytes -= this.undoStack.shift().bytes;
+      }
+    }
+    this.meta = meta; this.seq++;
+    this.onchange?.();
+  }
+
+  swap(from, to) {
+    const e = from.pop();
+    if (!e) return false;
+    const cur = this.grab(this.bctx, e.tiles);
+    this.putBack(e);
+    to.push({ ...cur, meta: this.meta });
+    this.meta = e.meta; this.seq++;
+    this.onchange?.();
+    return true;
+  }
+  undo() { return this.swap(this.undoStack, this.redoStack); }
+  redo() { return this.swap(this.redoStack, this.undoStack); }
+
+  // Start afresh on blank paper, with no history.
+  reset(w, h) {
+    this.w = Math.round(w); this.h = Math.round(h);
+    for (const c of [this.base, this.stroke, this.overlay]) { c.width = this.w; c.height = this.h; }
+    this._before = this.mask = this.store = this.cov = this.px = null;
+    this.undoStack = []; this.redoStack = [];
+    this.meta = { rev: 0, dirty: false }; this.seq++;
+  }
+  // Copy content into a new size (used when the mixing area is resized).
+  resize(w, h) {
+    const old = this.copy();
+    this.reset(w, h);
+    this.bctx.drawImage(old, 0, 0);
+  }
+}

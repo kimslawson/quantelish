@@ -1,0 +1,50 @@
+# Quantelish
+
+A touch-first paint app in the spirit of the Quantel Paintbox: hierarchical menu panels,
+colour-coded command blocks, and a palette with a real mixing area. It's plain HTML/CSS/JS
+with no build step.
+
+A personal project and a tribute. It isn't affiliated with or endorsed by Quantel or its successors.
+
+Run locally: `python3 -m http.server 8765`, then open http://localhost:8765
+(on an iPad, use your Mac's LAN address and run the server with `--bind 0.0.0.0`).
+
+## Conventions borrowed from the Paintbox
+- **Red** block = active choice · **green** = value (drag sideways to scrub, tap ‹ › to step) · **blue** = special / opens something
+- With the palette up, touching the picture picks its colour
+- Palette: tap a swatch to take it, hold to store; paint in the mix area, tap it to pick. The mixing brush is the picture's brush, eraser included (wash and restore paint instead)
+- Files are a straight list of revisions: `save` appends one, whichever revision you changed. Drag `Revision x of y` to scrub through them on the artboard; a scrub is one undo step, so unsaved changes can be got back
+- Rename a picture by editing its name in the Picture tab. `open` lists files to open; `pictures` lists them to rename, duplicate (with their history) or delete
+- `import` starts a new picture from an image on the device; `export` saves a PNG to it
+- Zoom: drag the green slider or tap − and +; double-click the percentage to fit the screen
+- The eraser goes back to bare paper; the restore brush paints back the revision you're working from
+- Colour stack: every colour you settle on is kept; prev / next step back and forth through all of them
+- Colour tab: `system` cycles the left-hand sliders through HSB, HWB, CMYK and OKLCH; RGB is always on the right
+- Mixing, on the picture and in the palette alike: `digital mix` covers and blends as light; `pigment mix` mixes like paint (blue + yellow → green). In pigment mode a stroke covers bare paper, and moves paint already there about halfway to the brush colour
+- Each tab shows what it has selected: the tool, the shape (solid when filled) and the colour
+
+## Gestures & keys
+Two fingers pinch/pan the picture. When the menu or the mixing area is wider than the window, pan it sideways with two fingers, a trackpad or the mouse wheel. After an Apple Pencil is used, one finger pans and only the Pencil paints.
+Keys: `1`–`8` tools · `[` `]` size · `P`/`Tab` palette · `X` / `⇧X` previous / next colour · `0` fit · `+` `-` zoom · `Space`-drag pan · `⌘Z` / `⇧⌘Z` · `⌘S` save.
+
+## Layout
+- `js/brush.js` — dab brush engine and `Surface` (picture + stroke layer + undo)
+- `js/palette.js` — swatches, mixing area, sizes, current colour
+- `js/main.js` — menu panel, view, input
+- `js/colour.js` — colour maths (HSB, HWB, CMYK, OKLCH)
+- `js/pigment.js` — the pigment-mixing model
+- `js/pan.js` — sideways panning for the menu and the mixing area
+- `js/files.js` — files and revisions, stored in the browser (IndexedDB)
+- `js/encoder.js` — background PNG encoding for saves and exports
+- `icons/` — the app icon: `favicon.svg` is the simple drawing for small sizes, `icon.svg` the detailed one for 128 px and up
+- `js/icons.js` — tool and shape icons
+
+## Tests
+`npm test` runs the smoke tests in headless Chrome, in about ten seconds. They need Node 22+ and Chrome, and there's
+nothing to install. `npm test -- zoom files` runs only the tests with those words in their names. Run them before each
+commit, and add one for each new feature.
+
+## Memory and storage
+- Undo keeps only the 64 px squares each change touched, and squares of a single colour cost almost nothing. It holds up
+  to 160 MB (`budget` in `js/brush.js`), then drops the oldest steps. It isn't saved with the file.
+- A revision is one flattened PNG: about 0.5 MB for a sketch, up to 10 MB for a full-page photo at 2732 × 1690.
