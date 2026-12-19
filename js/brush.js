@@ -101,10 +101,13 @@ function tint(tip, colour) {
 const LAYERED = new Set(['paint', 'chalk', 'pencil', 'wash', 'restore', 'eraser']);
 // Tools that lay down colour, and so can lay it down as pigment.
 const PIGMENTED = new Set(['paint', 'airbrush', 'chalk', 'pencil']);
-const SPACING = { paint: 0.1, pencil: 0.1, chalk: 0.18, wash: 0.12, restore: 0.1, eraser: 0.1, airbrush: 0.05, smudge: 0.1 };
+const SPACING = { paint: 0.1, pencil: 0.1, chalk: 0.18, wash: 0.12, restore: 0.1, eraser: 0.1, airbrush: 0.05 };
 // How far one full-strength pigment stroke moves the paint under it toward the brush colour.
 const WETNESS = 0.55;
 const FLOW = 0.08;      // airbrush, per dab
+// Smudge is a continuous drag. Stamped in steps, every detail leaves a row of ghosts one step
+// apart, so the steps are small and each is weakened to match: SMEAR and PICKUP are what a
+// tenth of the brush's width adds up to, however many steps that takes.
 const SMEAR = 0.45;     // smudge: how strongly the carried paint is laid down, per dab
 const PICKUP = 0.4;     // smudge: how much the finger picks up, per dab
 const TILE = 256;      // reading pixels back for pigment and smudge
@@ -120,7 +123,7 @@ export class Surface {
   constructor(container, w, h, opts = {}) {
     this.w = Math.round(w); this.h = Math.round(h);
     this.history = opts.history !== false;
-    this.useGpu = !!opts.gpu; // smudge on the graphics chip where there is one
+    this.useGpu = true; // smudge on the graphics chip where there is one
     this.budget = opts.budget || 160e6; // bytes of undo data; the oldest steps go when it's full
     this.base = mkCanvas(this.w, this.h);
     this.stroke = mkCanvas(this.w, this.h);
@@ -286,8 +289,8 @@ export class Surface {
 
   spacing(p) {
     const b = this.b, pr = clamp(p.pressure ?? 1, 0.02, 1);
-    const d = b.tool === 'smudge' ? this.smD : b.size * (b.pressureSize ? 0.12 + 0.88 * pr : 1);
-    return Math.max(0.5, d * SPACING[b.tool]);
+    if (b.tool === 'smudge') return this.smStep;
+    return Math.max(0.5, b.size * (b.pressureSize ? 0.12 + 0.88 * pr : 1) * SPACING[b.tool]);
   }
 
   strokeTo(p) {
@@ -321,7 +324,7 @@ export class Surface {
         break;
       case 'smudge':
         d = this.smD;
-        if (this.chip) this.chip.dab(p, a * b.opacity); else this.smudgeDab(p, a);
+        if (this.chip) this.chip.dab(p, a); else this.smudgeDab(p, a);
         break;
       case 'restore': {
         const m = this.mask.getContext('2d');
@@ -417,11 +420,15 @@ export class Surface {
   // coverage), lays some down at each dab and picks some up.
   startSmudge(p) {
     const D = (this.smD = Math.max(2, Math.round(this.b.size)));
-    if (this.chip) { this.chip.start(p, { size: D, soft: Math.max(0.5, this.b.softness), pigment: !!this.b.pigment, smear: SMEAR, pickup: PICKUP }); return; }
+    // the chip smooths over each step itself, so it needs no shorter ones than this
+    this.smStep = this.chip ? clamp(D * 0.04, 2, 10) : Math.max(1, D * 0.03);
+    const share = this.smStep / (D * 0.1);
+    this.smPickup = 1 - (1 - PICKUP) ** share;
+    if (this.chip) { this.chip.start(p, { size: D, soft: Math.max(0.5, this.b.softness), pigment: !!this.b.pigment, smear: SMEAR * this.b.opacity, pickup: this.smPickup, share }); return; }
     this.space = this.b.pigment ? PIGMENT : DIGITAL;
     this.cells = new Map();
     const n = this.space.n, soft = Math.max(0.5, this.b.softness);
-    this.smTip = fingertip(D, soft);
+    this.smTip = fingertip(D, soft).map((t) => 1 - (1 - t * SMEAR * this.b.opacity) ** share);
     this.carry = new Float32Array(D * D * n);
     this.carryA = new Float32Array(D * D);
     const x0 = Math.round(p.x - D / 2), y0 = Math.round(p.y - D / 2);
@@ -486,7 +493,7 @@ export class Surface {
     const D = this.smD, x0 = Math.round(p.x - D / 2), y0 = Math.round(p.y - D / 2);
     const r = this.clip([x0, y0, x0 + D, y0 + D]);
     if (!r) return;
-    const { carry, carryA, smTip } = this, n = this.space.n, k0 = SMEAR * a * this.b.opacity;
+    const { carry, carryA, smTip } = this, n = this.space.n, take = this.smPickup;
     for (let cy = (r.y / CELL) | 0; cy * CELL < r.y + r.h; cy++) {
       for (let cx = (r.x / CELL) | 0; cx * CELL < r.x + r.w; cx++) {
         const c = this.cell(cx, cy), { v, a: ca, touched } = c;
@@ -496,11 +503,11 @@ export class Surface {
           let i = (Y - y0) * D + (X0 - x0), q = (Y - c.y) * c.w + (X0 - c.x);
           for (let X = X0; X < X1; X++, i++, q++) {
             const tip = smTip[i];
-            if (tip < 0.004) continue;
+            if (tip < 0.0005) continue;
             const A = ca[q], cA = carryA[i];
             if (A === 0 && cA === 0) continue;
-            const s = tip * k0, nA = A + (cA - A) * s, w = nA > 0 ? (cA * s) / nA : 0;
-            const pA = cA + (nA - cA) * PICKUP, pw = pA > 0 ? (nA * PICKUP) / pA : 0;
+            const s = tip * a, nA = A + (cA - A) * s, w = nA > 0 ? (cA * s) / nA : 0;
+            const pA = cA + (nA - cA) * take, pw = pA > 0 ? (nA * take) / pA : 0;
             for (let m = 0, e = q * n, f = i * n; m < n; m++, e++, f++) {
               const mixed = v[e] + (carry[f] - v[e]) * w;
               v[e] = mixed;

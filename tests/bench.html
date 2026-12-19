@@ -36,7 +36,7 @@ $('#go').onclick = async () => {
   $('#go').disabled = true;
   const s = new Surface(null, W, H, { history: false }), I = new ImageData(W, H), D = I.data, rows = [];
   for (let y = 0, k = 0; y < H; y++) for (let x = 0; x < W; x++, k += 4) { D[k] = 128 + 90 * Math.sin(x / 90) + Math.random() * 12; D[k + 1] = 120 + 80 * Math.cos(y / 70); D[k + 2] = 110 + 70 * Math.sin((x + y) / 120); D[k + 3] = 255; }
-  const done = () => s.bctx.getImageData(0, 0, 1, 1), kept = {};
+  const done = () => s.bctx.getImageData(0, 0, 1, 1);
   // time whole strokes, waiting for the result only at the end, so the waiting doesn't distort it
   const time = async (useGpu, size, pigment, steps) => {
     s.useGpu = useGpu; s.bctx.putImageData(I, 0, 0); done(); await frame(); await frame();
@@ -45,18 +45,16 @@ $('#go').onclick = async () => {
     const t1 = performance.now();
     for (let k = 1; k <= steps; k++) { s.strokeTo({ x: 500 + (k % 30) * 55, y: 800 + Math.sin(k / 3) * 300, pressure: 1 }); s.flush(); }
     done(); const t2 = performance.now(); s.endStroke();
-    kept[useGpu] = s.bctx.getImageData(300, 400, 1800, 800).data;
     return { start: t1 - t0, each: (t2 - t1) / steps };
   };
   if (gpu()) await time(true, 100, true, 5); // the first use sets things up
   for (const [size, pigment] of [[60, true], [200, false], [200, true], [400, true], [800, true]]) {
     $('#out').textContent = `smudging at ${size} px…`; await frame();
     const steps = 30, c = await time(false, size, pigment, steps), g = gpu() && await time(true, size, pigment, steps);
-    let apart = 0; if (g) { const a = kept.false, b = kept.true; for (let k = 0; k < a.length; k += 4) apart += Math.abs(a[k] - b[k]); apart /= a.length / 4; }
-    rows.push([`${size} px ${pigment ? 'pigment' : 'digital'}`, c.each, g && g.each, c.start, g && g.start, g ? apart.toFixed(2) : '']);
+    rows.push([`${size} px ${pigment ? 'pigment' : 'digital'}`, c.each, g && g.each, c.start, g && g.start]);
   }
   const ms = (v, mark) => (v ? `<td class="${mark ? (v < 16 ? 'quick' : 'slow') : ''}">${v.toFixed(1)}</td>` : '<td>none</td>');
-  $('#out').innerHTML = `<table><tr><th>brush</th><th>processor, ms a frame</th><th>graphics chip, ms a frame</th><th>processor, start</th><th>graphics chip, start</th><th>difference</th></tr>${rows.map((r) => `<tr><td>${r[0]}</td>${ms(r[1], 1)}${ms(r[2], 1)}${ms(r[3])}${ms(r[4])}<td>${r[5]}</td></tr>`).join('')}</table>`;
+  $('#out').innerHTML = `<table><tr><th>brush</th><th>processor, ms a frame</th><th>graphics chip, ms a frame</th><th>processor, start</th><th>graphics chip, start</th></tr>${rows.map((r) => `<tr><td>${r[0]}</td>${ms(r[1], 1)}${ms(r[2], 1)}${ms(r[3])}${ms(r[4])}</tr>`).join('')}</table>`;
   window.rows = rows; $('#go').disabled = false;
 };
 

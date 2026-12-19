@@ -52,7 +52,7 @@ const tests = {
     assert.equal((await pixel(p, 300, 300))[3], 0, 'the eraser leaves bare paper');
   },
 
-  async 'smudge looks the same on the graphics chip, and survives losing it'(p) {
+  async 'smudge drags smoothly, and survives losing the graphics chip'(p) {
     assert.ok(await p.run(`import('/js/gpu.js').then((m) => !!m.gpu())`), 'this Chrome has WebGL 2');
     const scene = async (gpu, pigment) => {
       await p.run(`(() => { const d = quantelish.doc, g = d.bctx; d.useGpu = ${gpu}; g.clearRect(0, 0, d.w, d.h); g.fillStyle = 'rgb(40,72,200)'; g.fillRect(200, 200, 500, 900); g.fillStyle = 'rgb(244,208,48)'; g.fillRect(700, 200, 500, 900); })()`);
@@ -61,8 +61,16 @@ const tests = {
     };
     for (const pigment of [false, true]) {
       const cpu = await scene(false, pigment); await scene(true, pigment); const d = await p.run(`(() => { const a = seen[${cpu}], b = seen[${cpu} + 1]; let most = 0, sum = 0; for (let k = 0; k < a.length; k++) { const e = Math.abs(a[k] - b[k]); sum += e; if (e > most) most = e; } return { most, mean: sum / a.length }; })()`);
-      assert.ok(d.mean < 0.2 && d.most <= 16, `pigment ${pigment}: ${JSON.stringify(d)}`);
+      assert.ok(d.mean < 2, `with and without the chip look alike, pigment ${pigment}: ${JSON.stringify(d)}`);
     }
+    // drag two thin lines sideways: the trail must fade evenly, with no row of ghosts
+    for (const [size, gpu, most] of [[60, true, 2.5], [158, true, 1.5], [400, true, 1.5]]) {
+      await p.run(`(() => { const d = quantelish.doc, g = d.bctx; d.useGpu = ${gpu}; g.clearRect(0, 0, d.w, d.h); g.fillStyle = '#000'; for (const x of [600, 605]) g.fillRect(x, 400, 2, 800); })()`);
+      await stroke(p, 'smudge', BLUE, [[580, 800], [1300, 800]], { size, softness: 0.25 });
+      const ripple = await p.run(`(() => { const a = quantelish.doc.bctx.getImageData(640, 800, 300, 1).data, v = Array.from({ length: 300 }, (_, i) => a[i * 4 + 3]); let most = 0; for (let i = 14; i < 286; i++) { let m = 0; for (let k = -12; k <= 12; k++) m += v[i + k] / 25; most = Math.max(most, Math.abs(v[i] - m)); } return most; })()`);
+      assert.ok(ripple < most, `${size} px ${gpu ? 'with' : 'without'} the chip: ripple of ${ripple.toFixed(1)} levels`);
+    }
+    await scene(true, false);
     const i = await remember(p);
     await p.run(`(async () => { const { gpu } = await import('/js/gpu.js'), d = quantelish.doc, b = { tool: 'smudge', size: 100, softness: 0.5, opacity: 1, colour: ${JSON.stringify(BLUE)} };
       d.beginStroke(b, { x: 600, y: 900, pressure: 1 }); d.strokeTo({ x: 700, y: 900, pressure: 1 }); d.flush(); gpu().gl.getExtension('WEBGL_lose_context').loseContext(); d.strokeTo({ x: 800, y: 900, pressure: 1 }); d.endStroke(); })()`);

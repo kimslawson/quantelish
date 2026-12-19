@@ -145,27 +145,39 @@ vec3 col(vec4 a,vec4 b,vec4 d){return pigment?fromPigment(a,b,d):a.rgb;}
 const PICK_UP = `${SPACE}${OUT}uniform sampler2D pic;uniform ivec2 at,size;
 void main(){vec4 p=texelFetch(pic,clamp(at+ivec2(gl_FragCoord.xy),ivec2(0),size-1),0);
 vec(p.a>0.?p.rgb/p.a:vec3(0),o0,o1,o2);o3=vec4(p.a);paint=p;}`;
-const DAB = `${SPACE}${OUT}${CARRY}uniform sampler2D pic;uniform ivec2 at,size;uniform float wide,soft,press,pickup;
+// One step of the drag. `went` is how far the finger came since the last one. Over that stretch
+// the carried paint slid across each pixel, and the picture slid under the finger, so both are
+// averaged along it: that's what keeps separate steps from showing.
+const DAB = `${SPACE}${OUT}${CARRY}uniform sampler2D pic;uniform ivec2 at,size,went;uniform float wide,soft,press,pickup,share;
+bool within(ivec2 p,ivec2 n){return all(greaterThanEqual(p,ivec2(0)))&&all(lessThan(p,n));}
 void main(){ivec2 q=ivec2(gl_FragCoord.xy),P=at+q;
 o0=texelFetch(c0,q,0);o1=texelFetch(c1,q,0);o2=texelFetch(c2,q,0);o3=texelFetch(c3,q,0);float had=o3.x;
-bool inside=all(greaterThanEqual(P,ivec2(0)))&&all(lessThan(P,size));
-paint=inside?texelFetch(pic,P,0):vec4(0);
-float t=clamp((distance(gl_FragCoord.xy,vec2(wide*.5))/(wide*.5)-1.+soft)/soft,0.,1.),tip=1.-t*t*(3.-2.*t);
-if(!inside||tip<.004||(paint.a==0.&&had==0.))return;
-vec4 a,b,d;vec(paint.a>0.?paint.rgb/paint.a:vec3(0),a,b,d);
-float s=tip*press,now=mix(paint.a,had,s),w=now>0.?had*s/now:0.;
-a=mix(a,o0,w);b=mix(b,o1,w);d=mix(d,o2,w);
-paint=vec4(col(a,b,d)*now,now);
-float keep=mix(had,now,pickup),k=keep>0.?now*pickup/keep:0.;
-o0=mix(o0,a,k);o1=mix(o1,b,k);o2=mix(o2,d,k);o3=vec4(keep);}`;
+paint=within(P,size)?texelFetch(pic,P,0):vec4(0);
+float t=clamp((distance(gl_FragCoord.xy,vec2(wide*.5))/(wide*.5)-1.+soft)/soft,0.,1.),tip=1.-t*t*(3.-2.*t),s=1.-pow(1.-tip*press,share);
+if(!within(P,size)||s<.0002)return;
+int n=max(1,max(abs(went.x),abs(went.y)));
+vec4 a0=vec4(0),a1=a0,a2=a0,under=a0;float af=0.,nu=0.;
+for(int j=0;j<n;j++){ivec2 off=ivec2(round(vec2(went)*float(j)/float(n)));
+ivec2 f=clamp(q+off,ivec2(0),ivec2(int(wide)-1));float e=texelFetch(c3,f,0).x;
+a0+=texelFetch(c0,f,0)*e;a1+=texelFetch(c1,f,0)*e;a2+=texelFetch(c2,f,0)*e;af+=e;
+if(within(P-off,size)){under+=texelFetch(pic,P-off,0);nu+=1.;}}
+if(af>0.){a0/=af;a1/=af;a2/=af;}af/=float(n);under/=max(nu,1.);
+if(under.a==0.&&af==0.)return;
+vec4 a,b,d;
+vec(paint.a>0.?paint.rgb/paint.a:vec3(0),a,b,d);
+float now=mix(paint.a,af,s),w=now>0.?af*s/now:0.;
+paint=vec4(col(mix(a,a0,w),mix(b,a1,w),mix(d,a2,w))*now,now);
+if(n>1)vec(under.a>0.?under.rgb/under.a:vec3(0),a,b,d);
+float met=mix(under.a,af,s),v=met>0.?af*s/met:0.,keep=mix(had,met,pickup),k=keep>0.?met*pickup/keep:0.;
+o0=mix(o0,mix(a,a0,v),k);o1=mix(o1,mix(b,a1,v),k);o2=mix(o2,mix(d,a2,v),k);o3=vec4(keep);}`;
 
 export class GpuSmudge {
   constructor(g, surface) { this.g = g; this.s = surface; }
-  start(p, { size: D, soft, pigment, smear, pickup }) {
+  start(p, { size: D, soft, pigment, smear, pickup, share }) {
     const { g, s } = this;
     if (this.pic?.w !== s.w || this.pic?.h !== s.h) { g.free(this.pic); this.pic = g.texture(s.w, s.h); }
     if (this.D !== D) { this.letGo(); this.D = D; [this.patch, ...this.hold] = Array.from({ length: 9 }, () => g.texture(D, D)); }
-    Object.assign(this, { soft, pigment, smear, pickup, turn: 0, have: new Set() });
+    Object.assign(this, { soft, pigment, smear, pickup, share, last: null, turn: 0, have: new Set() });
     clearTimeout(this.resting);
     const x = Math.round(p.x - D / 2), y = Math.round(p.y - D / 2);
     this.reach(s.clip([x, y, x + D, y + D]) || s.clip([p.x - D, p.y - D, p.x + D, p.y + D]) || { x: 0, y: 0, w: s.w, h: s.h });
@@ -185,8 +197,10 @@ export class GpuSmudge {
     if (!r) return;
     this.reach(r);
     const [c0, c1, c2, c3] = hold.slice(turn, turn + 4);
+    const went = this.last ? [x - this.last[0], y - this.last[1]] : [0, 0];
+    this.last = [x, y];
     this.turn = 4 - turn;
-    g.pass(DAB, { pic, c0, c1, c2, c3, at: [x, y], size: [s.w, s.h], wide: D, soft: this.soft, press: this.smear * strength, pickup: this.pickup, pigment: this.pigment }, [this.patch, ...hold.slice(this.turn, this.turn + 4)], D, D);
+    g.pass(DAB, { pic, c0, c1, c2, c3, at: [x, y], went, share: this.share, size: [s.w, s.h], wide: D, soft: this.soft, press: this.smear * strength, pickup: this.pickup, pigment: this.pigment }, [this.patch, ...hold.slice(this.turn, this.turn + 4)], D, D);
     g.copyTo(pic, r.x, r.y, r.x - x, r.y - y, r.w, r.h);
   }
   show(r) { this.reach(r); this.g.show(this.pic, this.s.bctx, r); }

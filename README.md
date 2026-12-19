@@ -35,6 +35,8 @@ Keys: `1`–`8` tools · `[` `]` size · `P`/`Tab` palette · `X` / `⇧X` previ
 - `js/colour.js` — colour maths (HSB, HWB, CMYK, OKLCH)
 - `js/pigment.js` — the pigment-mixing model
 - `js/pan.js` — sideways panning for the menu and the mixing area
+- `js/gpu.js` — a small layer for running effects on the graphics chip (WebGL 2), and smudge built on it. Where there's
+  no usable chip, smudge falls back to the processor
 - `js/files.js` — files and revisions, stored in the browser (IndexedDB)
 - `js/encoder.js` — background PNG encoding for saves and exports
 - `icons/` — the app icon: `favicon.svg` is the simple drawing for small sizes, `icon.svg` the detailed one for 128 px and up
@@ -44,6 +46,8 @@ Keys: `1`–`8` tools · `[` `]` size · `P`/`Tab` palette · `X` / `⇧X` previ
 `npm test` runs the smoke tests in headless Chrome, in about ten seconds. They need Node 22+ and Chrome, and there's
 nothing to install. `npm test -- zoom files` runs only the tests with those words in their names. Run them before each
 commit, and add one for each new feature.
+
+`tests/bench.html` times smudge on the device it's opened on, processor against graphics chip, and measures touches.
 
 ## Memory and storage
 - Undo keeps only the 64 px squares each change touched, and squares of a single colour cost almost nothing. It holds up

@@ -11,8 +11,10 @@
 - **Trim old revisions.** Every revision is a full picture. Show how much space files use, and allow thinning them out.
 - **Palm rejection.** Middling on a real iPad without a Pencil. Idea: ignore touches with a large contact area, and drop
   a stroke if its touch spreads. Needs readings of finger and palm sizes from the iPad first.
-- **Smudge speed on the iPad.** Three to four times faster than it was, but a 400 px pigment smudge still takes about a
-  frame on a Mac. If it lags on the iPad, move it to the graphics chip (WebGL).
+- **Graphics chip on the iPad.** Smudge runs on it (`js/gpu.js`) and is quick on a Mac. Run `tests/bench.html` on the
+  iPad to confirm, and to collect finger and palm sizes.
+- **More for the graphics chip.** Good candidates: pigment strokes and fills, blur and sharpen brushes, whole-picture
+  effects. Poor ones: plain strokes and the eraser, which the browser already draws quickly.
 - **Try it with an Apple Pencil.** Pressure and one-finger panning after Pencil use are untested.
 - **Choose a licence.** The repo is public but has none, so nobody may legally reuse the code. MIT is the usual simple
   choice if reuse is fine; leave it out if not.
