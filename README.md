@@ -16,11 +16,20 @@ Run locally: `python3 -m http.server 8765`, then open http://localhost:8765
 - Files are a straight list of revisions: `save` appends one, whichever revision you changed. Drag `Revision x of y` to scrub through them on the artboard; a scrub is one undo step, so unsaved changes can be got back
 - Rename a picture by editing its name in the Picture tab. `open` lists files to open; `pictures` lists them to rename, duplicate (with their history) or delete
 - Unsaved changes are kept as a draft in the browser and come back after a reload or a dropped tab, as a step you can undo
-- `import` starts a new picture from an image on the device, at the image's own size (scaled down past about 12 megapixels); `export` saves a PNG to it
+- `import` starts a new picture from an image on the device, at the image's own size (scaled down past about 12 megapixels),
+  and keeps the untouched image as revision 1; `export` saves a PNG to it
 - Zoom: drag the green slider or tap − and +; double-click the percentage to fit the screen
 - The eraser goes back to bare paper; the restore brush paints back the revision you're working from
 - Colour stack: every colour you settle on is kept; prev / next step back and forth through all of them
 - Colour tab: `system` cycles the left-hand sliders through HSB, HWB, CMYK and OKLCH; RGB is always on the right
+- `mode` steps through five ways to pick: plain sliders; `coloured` sliders (press the colour you want); `space`, a 2D area
+  with a slider for hue; `image`, to pick colours from a picture of your own (`pick image` chooses it; pinch to zoom in); and
+  `random`, an endless sheet of colours to drag along and pick from, where neighbours go together (after 0to255.com's colour grid)
+- In `space`, `viz` changes how RGB and CMYK are shown: a `chart` of every combination, where a drag stays in its tile for
+  fine-tuning; the colour cube `peeled` from its white corner, layer by layer, down to black (in CMYK that's K); or a `cut`
+  square across it, from black to white. More can be added in `js/cube.js`
+- `usage` limits every colour selector to the colours in the picture you're painting; the rest are greyed. Moving one slider
+  may nudge the others, since you always land on a colour that's really there
 - Mixing, on the picture and in the palette alike: `digital mix` covers and blends as light; `pigment mix` mixes like paint (blue + yellow → green). In pigment mode a stroke covers bare paper, and moves paint already there about halfway to the brush colour
 - Each tab shows what it has selected: the tool, the shape (solid when filled) and the colour
 
@@ -33,6 +42,10 @@ Keys: `1`–`8` tools · `[` `]` size · `P`/`Tab` palette · `X` / `⇧X` previ
 - `js/palette.js` — swatches, mixing area, sizes, current colour
 - `js/main.js` — menu panel, view, input
 - `js/colour.js` — colour maths (HSB, HWB, CMYK, OKLCH)
+- `js/picker.js` — the coloured sliders and 2D colour areas
+- `js/cube.js` — the colour cube, peeled and cut
+- `js/drift.js` — the endless sheet of random colours
+- `js/used.js` — finding the colours a picture uses
 - `js/pigment.js` — the pigment-mixing model
 - `js/pan.js` — sideways panning for the menu and the mixing area
 - `js/gpu.js` — a small layer for running effects on the graphics chip (WebGL 2), and smudge built on it. Where there's

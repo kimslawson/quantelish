@@ -98,6 +98,14 @@ function oklchToLinear(L, C, H) {
 }
 const inGamut = (rgb) => rgb.every((v) => v >= -1e-4 && v <= 1 + 1e-4);
 
+// The most chroma a colour of this lightness and hue can have on an ordinary screen.
+export function oklchMost(l, h) {
+  const L = clamp(l / 100, 0, 1), fits = (c) => oklchToLinear(L, c, h).every((v) => v >= -1e-7 && v <= 1 + 1e-7);
+  let lo = 0, hi = 0.4;
+  for (let i = 0; i < 18; i++) { const mid = (lo + hi) / 2; if (fits(mid)) lo = mid; else hi = mid; }
+  return lo;
+}
+
 // Colours outside sRGB keep their lightness and hue and lose chroma until they fit.
 export function oklchToRgb({ l, c, h }) {
   const L = clamp(l / 100, 0, 1);

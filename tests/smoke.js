@@ -233,10 +233,33 @@ const tests = {
     let v = await move(25, (t) => [[500 + 300 * t, 400 + 120 * t], [620 + 345 * t, 430 + 120 * t]]);
     assert.equal(v.z, 100, 'dragging left the zoom alone'); near(v.x, 322, 12, 'and followed the fingers across'); near(v.y, 120, 8, 'and down');
     v = await move(4, (t) => [[700 - 250 * t, 500], [800 - 250 * t, 560]]); assert.equal(v.z, 100, 'a quick flick too');
-    v = await move(15, (t) => [[600 - 100 * t, 500], [700 + 100 * t, 500]]); near(v.z, 225, 30, 'a pinch zooms, less the little it takes to tell it from a drag');
+    // once it's a drag it stays one: stopping, turning back and spreading the fingers 130 px
+    v = await move(40, (t) => [[500 + 200 * Math.min(1, t * 3) - 150 * Math.max(0, t - 0.5), 500], [620 + 200 * Math.min(1, t * 3) + 110 * Math.max(0, t - 0.4), 520]]); assert.equal(v.z, 100, 'a drag whose fingers spread at the end');
+    v = await move(30, (t) => [[500 + 6 * Math.sin(t * 40), 400 + 160 * t], [600 - 8 * Math.sin(t * 33), 400 + 130 * t]]); assert.equal(v.z, 100, 'an unsteady one');
+    v = await move(15, (t) => [[600 - 100 * t, 500], [700 + 100 * t, 500]]); near(v.z, 235, 30, 'a pinch zooms, less the little it takes to tell it from a drag');
     v = await move(60, (t) => [[550 + 60 * t, 500], [750 - 60 * t, 500]]); assert.ok(v.z < 200, 'so does a slow one');
     const z = v.z; v = await move(15, (t) => [[600, 500], [700 + 150 * t, 500]]); assert.ok(v.z > z * 1.5, 'and one with the thumb held still');
     assert.equal(await p.run('quantelish.doc.undoStack.length'), 0, 'none of it painted');
+  },
+
+  async 'a resting hand neither paints nor moves the picture'(p) {
+    // fingers are made by hand here: Chrome's own can't be cancelled one at a time
+    await p.run(`(() => { const v = document.querySelector('#viewport'); v.setPointerCapture = () => {};
+      window.f = (type, id, x, y, size = 42, first = false) => v.dispatchEvent(new PointerEvent('pointer' + type, { bubbles: true, pointerType: 'touch', pointerId: id, isPrimary: first, clientX: x, clientY: y, width: size, height: size }));
+      window.nap = (t) => new Promise((r) => setTimeout(r, t)); window.line = async (id, x, y, size) => { for (let i = 1; i <= 10; i++) { f('move', id, x + i * 30, y, size); await nap(12); } };
+      window.now = () => ({ strokes: quantelish.doc.undoStack.length, x: Math.round(quantelish.view.tx), y: Math.round(quantelish.view.ty), z: Math.round(quantelish.view.s * 200) }); })()`);
+    const still = { x: 0, y: 0, z: 100 }, check = async (what, strokes, code) => assert.deepEqual(await p.run(`(async () => { ${code}; await nap(40); return now(); })()`), { strokes, ...still }, what);
+    await check('the palm lands while a finger is painting', 1, `f('down', 1, 300, 400, 42, true); await line(1, 300, 400); await line(1, 600, 420); f('down', 2, 700, 800, 63); f('move', 2, 720, 820, 180); await line(1, 900, 440); f('cancel', 2, 720, 820, 180); f('up', 1, 1200, 440)`);
+    await check('the palm is resting first, and stays', 2, `f('down', 3, 700, 850, 167, true); f('down', 4, 800, 880, 125); f('cancel', 4, 800, 880, 125); await nap(260); f('down', 5, 300, 500); await line(5, 300, 500); f('up', 5, 600, 500); f('cancel', 3, 700, 850, 167)`);
+    await check('a palm alone', 2, `f('down', 6, 700, 850, 188, true); f('move', 6, 703, 852, 209); await nap(100); f('cancel', 6, 703, 852, 209)`);
+    await check('a palm that lands small and spreads', 2, `f('down', 7, 700, 850, 42, true); f('move', 7, 702, 851, 125); await nap(60); f('cancel', 7, 702, 851, 125)`);
+    await check('two bits of palm at once', 2, `f('down', 8, 700, 850, 63, true); f('down', 9, 780, 870, 63); await nap(30); f('move', 8, 740, 880, 63); f('move', 9, 820, 900, 84); await nap(50); f('cancel', 8, 740, 880, 63); f('cancel', 9, 820, 900, 84)`);
+    // while a thumb still paints, with a drag or a tap
+    await check('a flat thumb, dragged', 3, `f('down', 10, 300, 600, 146, true); await line(10, 300, 600, 146); f('up', 10, 600, 600, 146)`);
+    await check('a flat thumb, tapped', 4, `f('down', 11, 400, 700, 146, true); await nap(60); f('up', 11, 400, 700, 146)`);
+    // and finger and thumb still pinch
+    const v = await p.run(`(async () => { f('down', 12, 600, 500, 146, true); await nap(60); f('down', 13, 700, 500, 63); for (let i = 1; i <= 12; i++) { f('move', 12, 600 - i * 10, 500, 146); f('move', 13, 700 + i * 10, 500, 63); await nap(16); } f('up', 12, 480, 500); f('up', 13, 820, 500); await nap(40); return now(); })()`);
+    assert.ok(v.z > 180 && v.strokes === 4, 'a pinch with a flat thumb zooms: ' + JSON.stringify(v));
   },
 
   async 'an imported image sets the size of the page'(p) {
@@ -244,17 +267,20 @@ const tests = {
     const bring = async (w, h, name) => {
       await p.run(`(async () => { const c = document.createElement('canvas'); c.width = ${w}; c.height = ${h}; const g = c.getContext('2d'); g.fillStyle = '#2048c8'; g.fillRect(0, 0, ${w}, ${h}); g.fillStyle = '#f4d030'; g.fillRect(${w} / 2, 0, ${w}, ${h});
         const t = new DataTransfer(); t.items.add(new File([await new Promise((r) => c.toBlob(r))], '${name}.png', { type: 'image/png' })); const f = document.querySelector('#file'); f.files = t.files; f.dispatchEvent(new Event('change')); })()`);
-      await p.until(`quantelish.doc.meta.dirty && document.querySelector('#docname').textContent === '${name}'`, 'the import');
+      await p.until(`quantelish.file?.name === '${name}' && quantelish.file.count === 1 && !quantelish.busy && !quantelish.doc.meta.dirty`, 'the import, saved as revision 1');
       return p.run('[quantelish.doc.w, quantelish.doc.h]');
     };
     assert.deepEqual(await bring(300, 200, 'small'), [300, 200]); assert.equal(await value(p, 'zoom'), '100%', 'a small one at its real size');
     assert.deepEqual([await pixel(p, 10, 10), await pixel(p, 290, 190)], [[32, 72, 200, 255], [244, 208, 48, 255]], 'edge to edge');
-    // the restore brush goes back to the image, not to bare paper
-    await stroke(p, 'paint', { r: 220, g: 30, b: 30 }, [[10, 100], [290, 100]]); await stroke(p, 'restore', BLUE, [[10, 100], [290, 100]], { size: 90 });
-    assert.deepEqual(await pixel(p, 50, 100), [32, 72, 200, 255]);
-    await act(p, 'save'); await p.until('quantelish.file?.count === 1', 'a save that needs no name'); assert.equal(await p.run('quantelish.file.w'), 300);
+    // the restore brush goes back to the image: at once, after the app is reopened, and from revision 1 after a save
+    const red = () => stroke(p, 'paint', { r: 220, g: 30, b: 30 }, [[10, 100], [290, 100]]), restored = async (when) => {
+      await stroke(p, 'restore', BLUE, [[10, 100], [290, 100]], { size: 90 }); assert.deepEqual(await pixel(p, 50, 100), [32, 72, 200, 255], when); };
+    await red(); await restored('at once');
+    await red(); await sleep(1800); await p.open(); await p.until('quantelish.doc.meta.dirty', 'the draft'); await red(); await restored('after reopening');
+    await red(); await tab(p, 'picture'); await act(p, 'save'); await p.until('quantelish.file.count === 2 && !quantelish.busy');
+    await p.click('[data-val="revision"]', 0.06); await p.until('quantelish.doc.meta.rev === 1 && !quantelish.busy'); assert.deepEqual(await pixel(p, 50, 100), [32, 72, 200, 255], 'the untouched image is still there');
     assert.deepEqual(await bring(4032, 3024, 'photo'), [4032, 3024], 'a 12-megapixel photo comes in whole');
-    await act(p, 'new'); await answer(p, 'alt'); await p.until(`quantelish.doc.w === 2732`, 'a new picture to be screen-sized again');
+    await act(p, 'new'); await p.until(`quantelish.doc.w === 2732`, 'a new picture to be screen-sized again');
     await bring(6000, 4000, 'huge').then(([w, h]) => { assert.ok(w * h <= 12.7e6); near(w / h, 1.5, 0.002, 'the shape of a scaled one'); });
   },
 
@@ -283,10 +309,215 @@ const tests = {
     assert.equal(await value(p, 'zoom'), '100%', 'double-click fits');
   },
 
+  async 'coloured sliders and colour areas give the colour you press'(p) {
+    await tab(p, 'colour'); const state = () => p.run('({ c: quantelish.state.colour, n: quantelish.state.stack.length })');
+    const close = (a, b, what, by = 6) => assert.ok(['r', 'g', 'b'].every((k, i) => Math.abs(a[k] - b[i]) <= by), `${what}: got ${JSON.stringify(a)}, showed ${b}`);
+    await act(p, 'mode'); assert.equal(await p.run(`document.querySelector('[data-mode]').textContent`), 'coloured');
+    let n = (await state()).n;
+    await p.click('[data-val="red"]', 0.75); let s = await state(); near(s.c.r, 193, 3, 'three quarters along red'); assert.equal(s.n, n + 1, 'one press, one colour on the stack');
+    await p.click('[data-val="bri"]', 0.02); await p.click('[data-val="bri"]', 0.99); assert.equal(Math.max(...Object.values((await state()).c)), 255, 'both ends can be reached');
+    // dragging ends where the finger does
+    const r = await p.run(`(() => { const b = document.querySelector('[data-val="green"]').getBoundingClientRect(); return [b.left, b.width, b.top + 17]; })()`);
+    n = (await state()).n; await p.drag([r[0] + 20, r[2]], [r[0] + r[1] / 3, r[2]], [r[0] + r[1] / 2, r[2]]); s = await state(); near(s.c.g, 128, 3, 'half way along green'); assert.equal(s.n, n + 1, 'a drag is one colour too');
+    await act(p, 'mode');
+    for (const system of ['hsb', 'hwb', 'cmyk', 'oklch']) {
+      assert.equal(await p.run('quantelish.state.system'), system);
+      await p.click('input.hex'); await p.type('#2878BE', 'Enter');
+      for (const area of [system, 'rgb']) for (const [x, y] of [[0.46, 0.45], [0.3, 0.8], [0.7, 0.4], [0.03, 0.95]]) { // clear of the gaps between a chart's tiles
+        const [X, Y, ...shown] = await p.run(`(() => { const e = document.querySelector('[data-area="${area}"]'), b = e.getBoundingClientRect(), c = e.querySelector('canvas'), d = c.getContext('2d').getImageData(Math.min(c.width - 1, c.width * ${x}), Math.min(c.height - 1, c.height * ${y}), 1, 1).data; return [b.left + b.width * ${x}, b.top + b.height * ${y}, ...d]; })()`);
+        await p.clickAt(X, Y); const { c } = await state();
+        const ring = await p.run(`(() => { const b = document.querySelector('[data-area="${area}"] i').getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
+        near(ring[0], X, 7, `${area}: the ring is under the finger across`);
+        if (shown[3] === 255) { close(c, shown, `${area} at ${x}, ${y}`, 12); near(ring[1], Y, 7, `${area}: and down`); }
+        else if (!shown[3]) assert.ok(ring[1] > Y, `${area}: where there's no such colour, the ring stops at the edge`);
+      }
+      for (const [w, h] of await p.run(`[...document.querySelectorAll('#cmds > *')].map((e) => { const a = e.getBoundingClientRect(), g = document.querySelector('#cmds').getBoundingClientRect(); return [a.width, a.right <= g.right && a.bottom <= g.bottom]; })`)) assert.ok(w > 80 && h, `${system}: laid out inside its column`);
+      await act(p, 'system');
+    }
+    await act(p, 'mode'); await act(p, 'mode'); assert.equal(await value(p, 'red'), String((await state()).c.r), 'back to plain sliders');
+  },
+
+  async 'the hex field: type, copy, and it keeps up with the sliders'(p) {
+    await tab(p, 'colour'); const hex = () => p.run(`document.querySelector('input.hex').value`), colour = () => p.run('JSON.stringify(quantelish.state.colour)'), n = () => p.run('quantelish.state.stack.length');
+    const picked = () => p.run('getSelection().toString()');
+    await p.click('input.hex'); assert.equal(await picked(), '#D62828', 'a click selects the whole code, ready to copy or replace');
+    const start = await n(); await p.cdp('Input.insertText', { text: '#12' }); assert.equal(await hex(), '#12', 'what is typed shows');
+    await p.cdp('Input.insertText', { text: '3ABC' }); assert.equal(await hex(), '#123ABC'); assert.equal(await colour(), '{"r":18,"g":58,"b":188}', 'a whole code works at once'); assert.equal(await n(), start, 'but is not on the stack yet');
+    await p.run(`quantelish.setColour({ r: 1, g: 2, b: 3 })`); assert.equal(await hex(), '#010203', 'a change from elsewhere shows, even with the field in use');
+    await p.run(`document.querySelector('input.hex').select()`); await p.type('40a048', 'Enter'); assert.equal(await hex(), '#40A048', 'tidied up'); assert.equal(await n(), start + 1);
+    await p.click('input.hex'); await p.type('ffffff', 'Escape'); assert.equal(await hex(), '#40A048', 'Escape goes back');
+    await p.click('input.hex'); await p.type('zzz', 'Enter'); assert.equal(await hex(), '#40A048', 'nonsense is ignored');
+    await p.click('input.hex'); await p.click('[data-val="green"]', 0.95); assert.equal(await hex(), '#40A148', 'a slider updates it');
+  },
+
+  async 'colours can be picked from an image of your own'(p) {
+    await tab(p, 'colour'); await p.run(`quantelish.state.sliders = 'space'`); await act(p, 'mode');
+    assert.ok(await p.run(`!!document.querySelector('.well.empty') && !!document.querySelector('[data-act="wellimport"]')`), 'it asks for an image');
+    const bring = (w, h) => p.run(`(async () => { const c = document.createElement('canvas'); c.width = ${w}; c.height = ${h}; const g = c.getContext('2d'); g.fillStyle = '#2048c8'; g.fillRect(0, 0, ${w}, ${h}); g.fillStyle = '#f4d030'; g.fillRect(${w} / 2, 0, ${w}, ${h});
+      const t = new DataTransfer(); t.items.add(new File([await new Promise((r) => c.toBlob(r))], 'a.png', { type: 'image/png' })); const f = document.querySelector('#wellfile'); f.files = t.files; f.dispatchEvent(new Event('change')); })()`);
+    const boxes = () => p.run(`['.well', '[data-val="red"]', '.chip-cur'].map((s) => { const b = document.querySelector(s).getBoundingClientRect(); return [b.left, b.top, b.width, b.height].map(Math.round); })`);
+    const pick = async (x) => { const [w] = await boxes(); await p.clickAt(w[0] + w[2] * x, w[1] + w[3] / 2); return p.run(`document.querySelector('input.hex').value`); };
+    let last;
+    for (const [w, h] of [[300, 300], [1200, 800], [200, 800]]) {
+      await bring(w, h); await p.until(`!document.querySelector('.well.empty') && Math.abs(document.querySelector('.well canvas').clientWidth / document.querySelector('.well canvas').clientHeight - ${w / h}) < 0.02`, 'the image at its own shape');
+      const [well, red, chip] = await boxes(); assert.equal(well[3], 145, 'the full height'); assert.ok(red[0] >= well[0] + well[2] && red[0] - well[0] - well[2] < 8 && chip[0] > red[0], 'the rest sits beside it');
+      if (last) assert.ok(Math.sign(red[0] - last) === Math.sign(well[2] - last + well[0]) , 'and moves with its width'); last = red[0];
+      assert.equal(await pick(0.2), '#2048C8'); assert.equal(await pick(0.8), '#F4D030');
+      assert.ok(await p.run(`[...document.querySelectorAll('#sub .cell')].every((e) => e.scrollWidth <= e.clientWidth + 1)`), 'the mode button fits its label');
+      assert.ok(await p.run(`!document.querySelector('.well i').hidden`)); await p.click('[data-val="red"]', 0.3); assert.ok(await p.run(`document.querySelector('.well i').hidden`), 'the ring goes once the colour is another');
+    }
+    assert.equal(await p.run('quantelish.doc.undoStack.length'), 0); await sleep(500); await p.open(); await p.until(`!document.querySelector('.well.empty')`, 'the image to still be there next time');
+  },
+
+  async 'usage: only colours in the picture can be picked'(p) {
+    const paints = { '#D62828': [300, { r: 214, g: 40, b: 40 }], '#2048C8': [600, { r: 32, g: 72, b: 200 }], '#F4D030': [900, { r: 244, g: 208, b: 48 }], '#808080': [1200, { r: 128, g: 128, b: 128 }] }, names = Object.keys(paints);
+    for (const [y, c] of Object.values(paints)) await stroke(p, 'paint', c, [[300, y], [1800, y]], { softness: 0.5 });
+    const hex = () => p.run(`document.querySelector('input.hex').value`), mode = (m) => p.run(`quantelish.state.sliders = '${m}'; document.querySelector('#cats [data-cat="colour"]').click()`);
+    await tab(p, 'colour'); await p.click('input.hex'); await p.type('#123456', 'Enter');
+    await act(p, 'usage'); assert.ok(await p.run(`document.querySelector('[data-act="usage"]').classList.contains('on')`));
+    for (const m of ['sliders', 'coloured', 'space']) for (let i = 0; i < 4; i++) {
+      await mode(m); const system = await p.run('quantelish.state.system');
+      const at = await p.run(`[...document.querySelectorAll('#cmds .area, #cmds .val')].map((e) => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.width, b.height, e.dataset.area || e.dataset.val]; })`);
+      const got = new Set();
+      for (const [x, y, w, h, name] of at) for (const f of [0.05, 0.2, 0.4, 0.6, 0.8, 0.95]) {
+        if (m === 'sliders') await p.drag([x + w / 2, y + h / 2], [x + w / 2 + 6, y + h / 2], [x + w * f, y + h / 2]); else await p.clickAt(x + w * f, y + h * f);
+        const c = await hex(); if (c !== '#123456') { assert.ok(names.includes(c), `${m}, ${system}, ${name}: ${c} isn't in the picture`); got.add(c); }
+      }
+      if (m !== 'space') assert.ok(got.size >= 3, `${m}, ${system}: other used colours can be reached, got ${[...got]}`);
+      else for (const area of [system, 'rgb']) {
+        const spots = await p.run(`(() => { const e = document.querySelector('[data-area="${area}"]'), b = e.getBoundingClientRect(); return e.spots.map(([x, y]) => [b.left + e.clientLeft + x, b.top + e.clientTop + y]); })()`);
+        assert.ok(spots.length >= (['rgb', 'cmyk'].includes(area) ? 4 : 1), `${area} shows them`); for (const s of spots.slice(0, 1)) { await p.clickAt(...s); assert.ok(names.includes(await hex()), `${area}: a used colour can be pressed`); }
+      }
+      await act(p, 'system');
+    }
+    // in space every used colour is there to press, and empty parts do nothing
+    await mode('space'); const spots = await p.run(`(() => { const e = document.querySelector('[data-area="rgb"]'), b = e.getBoundingClientRect(); return e.spots.map(([x, y]) => [b.left + e.clientLeft + x, b.top + e.clientTop + y]); })()`);
+    assert.equal(spots.length, 4); const each = []; for (const s of spots) { await p.clickAt(...s); each.push(await hex()); } assert.deepEqual(each.sort(), names.sort());
+    const last = await hex(), empty = await p.run(`(() => { const e = document.querySelector('[data-area="rgb"]'), b = e.getBoundingClientRect(); for (let y = 4; y < b.height; y += 4) for (let x = 4; x < b.width; x += 4) if (e.spots.every(([X, Y]) => Math.hypot(X - x, Y - y) > 30)) return [b.left + x, b.top + y]; })()`);
+    await p.clickAt(...empty); assert.equal(await hex(), last, 'a press on the grey changes nothing');
+    // new paint turns up by itself; ‹ and › step from one used value to the next; off puts everything back
+    await stroke(p, 'paint', { r: 64, g: 160, b: 72 }, [[300, 1500], [1800, 1500]]); await p.until(`document.querySelector('[data-area="rgb"]').spots.length === 5`, 'the new colour');
+    await mode('sliders'); await p.click('input.hex'); await p.type('#2048C8', 'Enter'); await p.click('[data-val="red"]', 0.95); assert.equal(await value(p, 'red'), '64');
+    await p.click('[data-val="red"]', 0.95); assert.equal(await value(p, 'red'), '128'); await p.click('[data-val="red"]', 0.05); assert.equal(await value(p, 'red'), '64');
+    await act(p, 'usage'); await p.click('[data-val="red"]', 0.95); assert.equal(await value(p, 'red'), '65', 'off again, every value can be had');
+    await mode('coloured'); await p.click('[data-val="blue"]', 0.99); assert.equal(await value(p, 'blue'), '255');
+  },
+
+  async 'the third button suits the mode, and usage is last'(p) {
+    const third = () => p.run(`[...document.querySelectorAll('#sub > *')].map((e) => e.dataset.act || '').join()`);
+    await p.run(`quantelish.state.sliders = 'sliders'`); await tab(p, 'colour');
+    for (const want of ['system,mode,,usage', 'system,mode,,usage', 'system,mode,viz,usage', 'system,mode,wellimport,usage', 'system,mode,,usage']) {
+      assert.equal(await third(), want); assert.ok(await p.run(`[...document.querySelectorAll('#sub .cell')].every((e) => e.scrollWidth <= e.clientWidth + 1)`), 'labels fit'); await act(p, 'mode');
+    }
+  },
+
+  async 'RGB and CMYK as a cube, peeled and cut'(p) {
+    await p.run(`Object.assign(quantelish.state, { sliders: 'space', system: 'cmyk' })`); await tab(p, 'colour');
+    const hex = () => p.run(`document.querySelector('input.hex').value`), type = async (c) => { await p.click('input.hex'); await p.type(c, 'Enter'); };
+    const box = (s) => p.run(`(() => { const e = document.querySelector('${s}'), b = e.getBoundingClientRect(); return [b.left + 1, b.top + 1, e.clientWidth, e.clientHeight]; })()`);
+    const ring = (s) => p.run(`(() => { const e = document.querySelector('${s}'), b = e.getBoundingClientRect(); return [b.left + 1 + parseFloat(e.style.getPropertyValue('--x')), b.top + 1 + parseFloat(e.style.getPropertyValue('--y'))]; })()`);
+    const shown = (s, x, y) => p.run(`(() => { const c = document.querySelector('${s} canvas'), b = c.getBoundingClientRect(); return [...c.getContext('2d').getImageData((${x} - b.left) / b.width * c.width, (${y} - b.top) / b.height * c.height, 1, 1).data]; })()`);
+    const rgb = () => p.run(`(({ r, g, b }) => [r, g, b])(quantelish.state.colour)`), close = (a, b, by, why) => a.slice(0, 3).forEach((v, i) => near(v, b[i], by, why + ': ' + a + ' / ' + b));
+    const label = (n, w) => p.run(`document.querySelector('[data-cube="${n}"] .${w}').textContent`);
+    assert.ok(await p.run(`document.querySelectorAll('.chart').length === 2 && !document.querySelector('.cube')`), 'the chart to begin with');
+    for (const [viz, names] of [['peeled', ['bright', 'K']], ['cut', ['light', 'ink']]]) {
+      await act(p, 'viz'); assert.equal(await p.run(`document.querySelector('[data-viz]').textContent`), viz);
+      assert.deepEqual([await label('rgb', 'lab'), await label('cmyk', 'lab')], names);
+      for (const n of ['rgb', 'cmyk']) {
+        const solid = `[data-cube="${n}"] .solid`, depth = `[data-cube="${n}"] .depth`;
+        // any colour has its place: the ring is on it, and pressing there gives it back
+        for (const c of ['#D6A040', '#2048C8', '#30A050', '#808080', '#C83080']) {
+          await type(c); const want = await rgb(), at = await ring(solid); close(await shown(solid, ...at), want, 8, `${viz} ${n} shows ${c} under the ring`);
+          await p.clickAt(...at); close(await rgb(), want, 8, `${viz} ${n} gives ${c}`);
+        }
+        // all over the box, you get what you press; off the cube, the nearest
+        const [x, y, w, h] = await box(solid);
+        for (const [u, v] of [[0.5, 0.5], [0.4, 0.35], [0.62, 0.6], [0.45, 0.7], [0.02, 0.02], [0.98, 0.98]]) {
+          const seen = await shown(solid, x + w * u, y + h * v); await p.clickAt(x + w * u, y + h * v);
+          if (seen[3] === 255) close(await rgb(), seen, 4, `${viz} ${n} at ${u}, ${v}`); else assert.equal(seen[3], 0);
+        }
+        // the slider goes all the way to black and white, and comes back to the same colour
+        await type('#D6A040'); const [X, Y, W, H] = await box(depth), was = await rgb(), num = await label(n, 'num'), y0 = Y + H * (viz === 'peeled' ? 0.2 : 0.4);
+        await p.clickAt(X + W / 2, y0); const there = await rgb(); await p.clickAt(X + W / 2, Y + H - 1); assert.equal(await hex(), '#000000');
+        await p.clickAt(X + W / 2, y0); assert.deepEqual(await rgb(), there, 'back up from black'); assert.notEqual(num, ''); assert.notDeepEqual(there, was);
+        if (viz === 'cut') { await p.clickAt(X + W / 2, Y); assert.equal(await hex(), '#FFFFFF'); }
+      }
+    }
+    // K is K
+    await act(p, 'viz'); await act(p, 'viz'); await type('#804020'); assert.equal(await label('cmyk', 'num'), Math.round(await p.run('quantelish.state.cv.key')) + '%');
+    // and usage keeps to used colours here too
+    for (const [y, c] of [[300, { r: 214, g: 40, b: 40 }], [600, { r: 32, g: 72, b: 200 }], [900, { r: 244, g: 208, b: 48 }]]) await stroke(p, 'paint', c, [[300, y], [1800, y]], { softness: 0.5 });
+    await tab(p, 'colour'); await act(p, 'usage'); const used = ['#D62828', '#2048C8', '#F4D030'];
+    for (let i = 0; i < 2; i++) { const got = new Set(); for (const n of ['rgb', 'cmyk']) { const [X, Y, W, H] = await box(`[data-cube="${n}"] .depth`), [x, y, w, h] = await box(`[data-cube="${n}"] .solid`);
+      for (const f of [0.02, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8]) { await p.clickAt(X + W / 2, Y + H * f); const a = await hex(); assert.ok(used.includes(a) || a === '#804020', a); got.add(a); await p.clickAt(x + w * f, y + h * f); assert.ok([...used, '#804020'].includes(await hex())); } }
+      assert.ok(used.every((c) => got.has(c)), 'every used colour can be reached: ' + [...got]); await act(p, 'viz'); }
+  },
+
+  async 'random: an endless sheet, dragged along and picked from'(p) {
+    await p.run(`quantelish.state.sliders = 'image'`); await tab(p, 'colour'); await act(p, 'mode');
+    const at = () => p.run(`(() => { const c = document.querySelector('.drift canvas'), b = c.getBoundingClientRect(); return [b.left, b.top, b.width, b.height]; })()`), [x, y, w, h] = await at(), s = h / 4, dpr = await p.run('devicePixelRatio'); // the browser divides a simulated wheel by that
+    const row = (from = 0) => p.run(`(() => { const c = document.querySelector('.drift canvas'), g = c.getContext('2d'), k = c.width / c.clientWidth, o = []; for (let i = 0; i < 8; i++) o.push([...g.getImageData((${from} + i * ${s} + ${s} / 2) * k, ${s} * 1.5 * k, 1, 1).data.slice(0, 3)].join()); return o; })()`);
+    const colour = () => p.run(`(({ r, g, b }) => [r, g, b].join())(quantelish.state.colour)`), stack = () => p.run('quantelish.state.stack.length');
+    const first = await row(); assert.ok(new Set(first).size > 5, 'different colours');
+    // a press picks exactly what's there, and the stack remembers it
+    const n = await stack(); await p.clickAt(x + s * 2.5, y + s * 1.2); assert.equal(await colour(), first[2]); assert.equal(await stack(), n + 1);
+    // a drag moves the sheet and picks nothing; dragging back finds the same colours, both ways from the start
+    for (const way of [1, -1]) {
+      const a = [x + w / 2 - way * s * 2, y + h / 2], b = [a[0] + way * s * 4, a[1]];
+      for (let i = 0; i < 3; i++) { await p.drag(a, b); await sleep(100); } const there = await row(); assert.notDeepEqual(there, first); assert.equal(await colour(), first[2], 'nothing picked');
+      for (let i = 0; i < 3; i++) { await p.drag(b, a); await sleep(100); } await p.run('0');
+    }
+    // the wheel moves it too, and the menu stays where it was
+    let before = await row(); for (let i = 0, was; i < 60 && String(was) !== String(before); i++) { await sleep(150); was = before; before = await row(); } // let it glide to a stop
+    const left = await p.run(`document.querySelector('#mid').scrollLeft`);
+    await p.cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: x + 50, y: y + 50, deltaX: 3 * s * dpr, deltaY: 0 }); await sleep(100); assert.equal((await row())[0], before[3]);
+    await p.cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: x + 50, y: y + 50, deltaX: -3 * s * dpr, deltaY: 0 }); await sleep(100); assert.deepEqual(await row(), before, 'the same colours are still there'); assert.equal(await p.run(`document.querySelector('#mid').scrollLeft`), left);
+    // a long way off in either direction, still lively, and neighbours are closer than strangers
+    const r = await p.run(`(async () => { const { Drift } = await import('/js/drift.js'), d = new Drift(4), gap = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]); let near = 0, far = 0, wide = 0, n = 0;
+      for (let c = -3000; c < 3000; c++) for (let q = 0; q < 4; q++) { const a = d.at(c, q); if (a.some((v) => !(v >= 0 && v <= 255 && Number.isInteger(v)))) throw Error('not a colour: ' + a); near += gap(a, d.at(c + 1, q)); far += gap(a, d.at(c + 400, q)); wide += Math.max(...a) - Math.min(...a); n++; }
+      return [near / n, far / n, wide / n]; })()`);
+    assert.ok(r[0] < r[1] * 0.75, 'neighbours go together: ' + r); assert.ok(r[2] > 60, 'and it stays colourful: ' + r);
+    await act(p, 'mode'); assert.ok(await p.run(`!document.querySelector('.drift') && !!document.querySelector('[data-val="red"]')`), 'back round to sliders');
+  },
+
+  async 'the colour image zooms and moves under two fingers'(p) {
+    await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }); await p.size(744);
+    await p.run(`quantelish.state.sliders = 'image'`); await tab(p, 'colour');
+    // sixteen bands across, so what's under a point says where it is in the image
+    await p.run(`(async () => { const c = document.createElement('canvas'); c.width = 1600; c.height = 800; const g = c.getContext('2d'); for (let i = 0; i < 16; i++) { g.fillStyle = 'rgb(' + i * 16 + ',100,50)'; g.fillRect(i * 100, 0, 100, 800); }
+      const t = new DataTransfer(); t.items.add(new File([await new Promise((r) => c.toBlob(r))], 'a.png', { type: 'image/png' })); const f = document.querySelector('#wellfile'); f.files = t.files; f.dispatchEvent(new Event('change')); })()`);
+    await p.until(`!document.querySelector('.well.empty') && document.querySelector('.well canvas').clientWidth > 250`); await p.run(`document.querySelector('#mid').scrollLeft = 120`); await sleep(100);
+    const box = () => p.run(`(() => { const b = document.querySelector('.well').getBoundingClientRect(); return [b.left, b.top, b.width, b.height]; })()`), scroll = () => p.run(`Math.round(document.querySelector('#mid').scrollLeft)`);
+    const band = (x, y) => p.run(`(() => { const c = document.querySelector('.well canvas'), b = c.getBoundingClientRect(), d = c.getContext('2d').getImageData((${x} - b.left) / b.width * c.width, (${y} - b.top) / b.height * c.height, 1, 1).data; return Math.round(d[0] / 16); })()`);
+    const two = async (a, b, steps = 10) => { const t = (type, f) => p.cdp('Input.dispatchTouchEvent', { type, touchPoints: f.map(([x, y], id) => ({ x, y, id })) }); await t('touchStart', [a[0]]); await t('touchStart', a);
+      for (let i = 1; i <= steps; i++) { await t('touchMove', a.map(([x, y], k) => [x + (b[k][0] - x) * i / steps, y + (b[k][1] - y) * i / steps])); await sleep(16); } await t('touchEnd', []); await sleep(60); };
+    let [x, y, w, h] = await box(); const cx = x + w / 2, cy = y + h / 2, s0 = await scroll(), under = await band(cx + 3, cy), stack = await p.run('JSON.stringify(quantelish.state.colour)');
+    const wide = async () => { const [l, , W] = await box(); return (await band(l + W - 8, cy)) - (await band(l + 8, cy)); };
+    assert.equal(await wide(), 15, 'all of it shows');
+    await two([[cx - 20, cy], [cx + 20, cy]], [[cx - 80, cy], [cx + 80, cy]]);
+    assert.ok(await wide() <= 7, 'pinched open'); near(await band(cx + 3, cy), under, 1, 'the middle stayed put'); assert.equal(await scroll(), s0, 'and the menu too'); assert.equal(await p.run('JSON.stringify(quantelish.state.colour)'), stack, 'nothing was picked');
+    const was = await band(cx, cy); await two([[cx - 20, cy], [cx + 20, cy]], [[cx - 90, cy], [cx - 50, cy]]); assert.ok(await band(cx, cy) > was, 'a drag moves the image'); assert.equal(await scroll(), s0);
+    const shown = await band(cx + 10, cy); await p.run(`document.querySelector('#mid').scrollLeft`); await p.clickAt(cx + 10, cy); near(await p.run('quantelish.state.colour.r') / 16, shown, 0.2, 'zoomed in, you still get the colour you press');
+    await two([[cx - 90, cy], [cx + 90, cy]], [[cx - 8, cy], [cx + 8, cy]]); assert.equal(await wide(), 15, 'pinched shut, all of it shows again');
+    await two([[cx - 20, cy], [cx + 20, cy]], [[cx - 60, cy], [cx - 20, cy]]); assert.ok(await scroll() > s0 + 20, 'and then a drag moves the menu');
+    [x, y] = await box(); await p.cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: x + 100, y: cy, deltaX: 0, deltaY: -160, modifiers: 2 }); await sleep(100); assert.ok(await wide() < 14, 'a trackpad pinch zooms too');
+  },
+
+  async 'the brush preview follows the zoom'(p) {
+    await set(p, { tool: 'paint', size: 60 }); await tab(p, 'paint');
+    const inked = async () => { await sleep(400); return p.run(`(() => { const c = document.querySelector('#detail .preview .s-base'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 180 && d[i + 1] < 90 && d[i + 3] > 200) n++; return n; })()`); };
+    const full = await inked(), key = (k) => p.cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: k });
+    await key('-'); await key('-'); assert.equal(await value(p, 'zoom'), '50%');
+    near((await inked()) / full, 0.5, 0.15, 'half the zoom, half the width, from the keyboard');
+    await key('0'); near((await inked()) / full, 1, 0.05, 'and back');
+    await p.cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 600, y: 500, deltaX: 0, deltaY: 140, modifiers: 2 });
+    assert.ok((await inked()) < full * 0.9, 'by pinching a trackpad');
+  },
+
   async 'colour systems agree, and the stack steps'(p) {
     await tab(p, 'colour');
-    for (let i = 0; i < 4; i++) { assert.equal(await p.run(`document.querySelector('[data-act="hex"]').textContent`), '#D62828'); await act(p, 'system'); }
-    for (const c of ['#2048C8', '#40A048']) { await act(p, 'hex'); await p.run(`document.querySelector('.hexin').select()`); await p.type(c, 'Enter'); }
+    for (let i = 0; i < 4; i++) { assert.equal(await p.run(`document.querySelector('input.hex').value`), '#D62828'); await act(p, 'system'); }
+    for (const c of ['#2048C8', '#40A048']) { await p.click('input.hex'); await p.type(c, 'Enter'); }
     const hex = () => p.run(`document.querySelector('.hexv').textContent + ' ' + document.querySelector('.pos').textContent`);
     assert.equal(await hex(), '#40A048 3 / 3');
     await act(p, 'back'); await act(p, 'back'); assert.equal(await hex(), '#D62828 1 / 3');

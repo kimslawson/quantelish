@@ -129,7 +129,6 @@ body.menu-bottom #panel {
 .cell.special { background: var(--sp); color: var(--sp-ink); border-color: var(--sp-edge); }
 .cell.special.on { background: var(--on); color: var(--on-ink); border-color: var(--on-edge); }
 .cell.disabled { color: var(--ink-dim); background: #e3e3e3; border-color: #cdcdcd; font-weight: 400; pointer-events: none; }
-.cell.hex { font-variant-numeric: tabular-nums; letter-spacing: .04em; }
 
 /* green value fields: drag to scrub, tap ‹ › to step */
 .cell.val {
@@ -154,6 +153,52 @@ body.menu-bottom #panel {
 .cell.val.zoom .step { font-size: 18px; opacity: .7; }
 .cell.val.scrub { box-shadow: inset 0 0 0 2px #4f9a45; }
 .cell.mixmode { font-weight: 600; }
+/* the hex code: a real text field, so it can be typed in and copied from */
+input.hex {
+  display: block; width: 100%; min-width: 0; height: var(--row); margin: 0; padding: 0 4px; text-align: center;
+  font: inherit; font-size: 16px; letter-spacing: .03em; font-variant-numeric: tabular-nums;
+  border: 1px solid #9a9a9a; border-radius: 4px; background: #fff; color: #111; -webkit-text-fill-color: #111; opacity: 1;
+  -webkit-user-select: text; user-select: text; -webkit-touch-callout: default;
+}
+input.hex:focus { outline: 2px solid var(--sp-edge); border-color: var(--navy); }
+
+/* coloured sliders and 2D areas: white notches with a dark edge show on any colour */
+.cell.val.coloured { position: relative; cursor: crosshair; border-color: #6f6f6f; }
+.cell.val.coloured.scrub { box-shadow: none; }
+.cell.val.coloured .lab, .cell.val.coloured .num {
+  flex: none; opacity: 1; z-index: 1; pointer-events: none; padding: 3px 5px; border-radius: 3px;
+  background: rgba(236,236,236,.85); color: #222; font-size: 12.5px; font-weight: 650; line-height: 1;
+}
+.cell.val.coloured::before, .cell.val.coloured::after {
+  content: ""; position: absolute; left: var(--x); width: 3px; height: 8px; margin-left: -1.5px; pointer-events: none;
+  background: #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.6);
+}
+.cell.val.coloured::before { top: 0; }
+.cell.val.coloured::after { bottom: 0; }
+.area {
+  position: relative; overflow: hidden; border: 1px solid #6f6f6f; border-radius: 4px; cursor: crosshair; touch-action: none;
+  background: repeating-linear-gradient(45deg, #d2d2d2 0 4px, #c6c6c6 4px 8px); /* where there are no colours */
+}
+.area.chart { background: var(--panel); border-color: transparent; overflow: visible; }
+.area.chart i { width: 11px; height: 11px; margin: -5.5px 0 0 -5.5px; }
+/* picking from an image: it takes the room it needs, and the rest moves over */
+#cmds.imaged { grid-template-columns: var(--well, 213px) repeat(2, 112px); }
+.well { position: relative; border: 1px solid #6f6f6f; border-radius: 4px; overflow: hidden; cursor: crosshair; touch-action: none; background: #fff; }
+.well canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.well button { display: none; }
+.well.empty { background: repeating-linear-gradient(45deg, #d2d2d2 0 4px, #c6c6c6 4px 8px); }
+.well.empty canvas { display: none; }
+.well.empty button { display: block; position: absolute; inset: 0; width: 100%; border: 0; background: none; padding: 0 28px; line-height: 1.35; color: #333; cursor: pointer; }
+.drift { position: relative; border: 1px solid #6f6f6f; border-radius: 4px; overflow: hidden; cursor: crosshair; touch-action: none; }
+.drift canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.cube { display: grid; grid-template-columns: 1fr 44px; gap: var(--gap); min-width: 0; }
+.depth { position: relative; border: 1px solid #6f6f6f; border-radius: 4px; cursor: crosshair; touch-action: none; overflow: hidden; }
+.depth::before, .depth::after { content: ""; position: absolute; top: var(--y); height: 3px; width: 8px; margin-top: -1.5px; background: #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.6); pointer-events: none; }
+.depth::before { left: 0; } .depth::after { right: 0; }
+.depth .lab, .depth .num { position: absolute; left: 2px; right: 2px; padding: 3px 0; border-radius: 3px; background: rgba(236,236,236,.85); color: #222; font-size: 11px; font-weight: 650; line-height: 1; text-align: center; opacity: 1; pointer-events: none; }
+.depth .lab { top: 3px; } .depth .num { bottom: 3px; }
+.area canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.area i, .well i { position: absolute; left: var(--x); top: var(--y); width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.6), inset 0 0 0 1px rgba(0,0,0,.6); pointer-events: none; }
 .cell.val.disabled { background: #e3e3e3; color: var(--ink-dim); border-color: #cdcdcd; }
 .cell.val.disabled .num { font-weight: 400; }
 
@@ -255,8 +300,6 @@ body[data-tab="picture"] #detail { gap: 14px; }
   opacity: 0; transition: opacity .2s, transform .2s; pointer-events: none;
 }
 #flash.show { opacity: 1; transform: translate(-50%, 0); }
-
-input.hexin { font: inherit; text-align: center; background: #fff; outline: 2px solid var(--sp-edge); -webkit-user-select: text; user-select: text; }
 
 #savesheet { position: absolute; inset: 0; z-index: 6; display: none; place-items: center; background: rgba(20,20,20,.72); }
 #savesheet.show { display: grid; }

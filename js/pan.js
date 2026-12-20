@@ -1,6 +1,7 @@
 // Sideways panning for a strip that may be wider than its window (the menu, the mixing area).
 //
-//   two fingers            → pan, wherever they land, even on a slider or on wet paint
+//   two fingers            → pan, wherever they land, even on a slider or on wet paint,
+//                            unless the first is already busy: then the second is a resting hand
 //   one finger             → never pans; it belongs to whatever is under it
 //   trackpad, mouse wheel  → pan; wheel down goes right
 //
@@ -9,7 +10,7 @@
 
 const RAMP = 48; // px from the end over which the shadow comes and goes
 
-export function pannable(view, { cancel = () => {}, skipWheel = () => false } = {}) {
+export function pannable(view, { cancel = () => {}, skip = () => false, skipWheel = () => false } = {}) {
   const frame = view.parentElement, touches = new Map();
   let pan = null, trail = [], raf = 0, ended = -1e4;
   const room = () => view.scrollWidth - view.clientWidth;
@@ -39,10 +40,12 @@ export function pannable(view, { cancel = () => {}, skipWheel = () => false } = 
 
   // Capturing, so a second finger is seen here before whatever it lands on.
   view.addEventListener('pointerdown', (e) => {
-    if (e.pointerType !== 'touch') return;
+    if (e.pointerType !== 'touch' || skip(e)) return;
     cancelAnimationFrame(raf);
     if (e.isPrimary) { touches.clear(); pan = null; } // a first finger: forget any whose lifting we missed
-    touches.set(e.pointerId, { x: e.clientX });
+    const [first] = touches.values();
+    if (first && touches.size === 1 && !pan && first.far > 10 && performance.now() - first.t > 200) { e.stopPropagation(); return; }
+    touches.set(e.pointerId, { x: e.clientX, x0: e.clientX, y0: e.clientY, t: performance.now(), far: 0 });
     if (touches.size > 1 && room() > 0) {
       if (!pan) cancel(); // whatever the first finger had started
       trail = []; grip();
@@ -53,6 +56,7 @@ export function pannable(view, { cancel = () => {}, skipWheel = () => false } = 
     const t = touches.get(e.pointerId);
     if (!t) return;
     t.x = e.clientX;
+    t.far = Math.max(t.far, Math.hypot(e.clientX - t.x0, e.clientY - t.y0));
     if (!pan) return;
     e.stopPropagation();
     view.scrollLeft = pan.from - (middle() - pan.x);

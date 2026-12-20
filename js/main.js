@@ -1,10 +1,14 @@
 import { Surface } from './brush.js';
+import { AREAS, band, along, place, paintArea, paintChart, inChart, chartSpot } from './picker.js';
+import { coloursIn, slotsFor, slotNear, SLOTS } from './used.js';
+import { CUBES, VIZ, atSpot, paintCube } from './cube.js';
+import { Drift } from './drift.js';
 import { pannable } from './pan.js';
-import { listFiles, getFile, getRevision, addRevision, renameFile, removeFile, duplicateFile, loadDraft, saveDraft, dropDraft, encodePNG, lasting } from './files.js';
+import { listFiles, getFile, getRevision, addRevision, renameFile, removeFile, duplicateFile, loadDraft, saveDraft, dropDraft, loadWell, saveWell, encodePNG, lasting } from './files.js';
 import { TOOL_ICONS, SHAPE_ICONS, BADGE } from './icons.js';
 import { Palette, defaultSwatches } from './palette.js';
 import {
-  clamp, rgbToHsv, hsvToRgb, rgbToHwb, hwbToRgb, rgbToCmyk, cmykToRgb, rgbToOklch, oklchToRgb,
+  clamp, rgbToHsv, hsvToRgb, rgbToHwb, hwbToRgb, rgbToCmyk, cmykToRgb, rgbToOklch, oklchToRgb, oklchMost,
   toCss, toHex, fromHex, sameColour, isLight,
 } from './colour.js';
 
@@ -24,6 +28,8 @@ const DEFAULTS = {
   colour: { r: 214, g: 40, b: 40 },
   stack: null, si: 0,        // colour stack: every colour used, and where we are in it
   system: 'hsb',             // hsb | hwb | cmyk | oklch
+  sliders: 'sliders',        // how the Colour tab shows them: sliders | coloured | space | image | random
+  viz: 'chart',              // how space shows RGB and CMYK: chart, or one of CUBES
   mixMode: 'digital',        // digital | pigment
   menuAt: 'top',
   fileId: null,              // the file to reopen next time
@@ -38,6 +44,7 @@ if (!Array.isArray(state.swatches) || state.swatches.length !== 32) state.swatch
 if (!Array.isArray(state.stack) || !state.stack.length) { state.stack = [{ ...state.colour }]; state.si = 0; }
 state.si = clamp(state.si | 0, 0, state.stack.length - 1);
 delete state.prev; // from v1
+if (!VIZ.includes(state.viz)) state.viz = 'chart';
 
 // Settings are written shortly after the last change, or at once if the page is going away.
 let saveT = 0;
@@ -104,8 +111,9 @@ function syncComponents() {
 }
 syncComponents();
 
-function setComponent(key, v) {
-  state.cv = { ...state.cv, [key]: v };
+function setComponent(key, v) { setComponents({ [key]: v }); }
+function setComponents(some) {
+  state.cv = { ...state.cv, ...some };
   state.colour = SYSTEMS[state.system].to(state.cv);
   save(); refresh();
 }
@@ -156,7 +164,7 @@ const pageSize = () => [viewport.clientWidth, viewport.clientHeight].map((n) => 
 const doc = new Surface(stage, ...pageSize());
 const sizeStage = () => { stage.style.width = doc.w + 'px'; stage.style.height = doc.h + 'px'; };
 sizeStage();
-doc.onchange = () => { draftSoon(); refresh(); };
+doc.onchange = () => { draftSoon(); refresh(); if (usage.on) countSoon(); };
 
 // Zoom, where 1 is 100%: one picture pixel to one screen pixel. At 0% there'd be nothing to
 // see or to zoom back into, so it stops just short.
@@ -167,7 +175,9 @@ const zoomToPos = (z) => (z <= 1 ? z / 2 : 0.5 + Math.log(z) / Math.log(ZOOM_MAX
 const posToZoom = (p) => (p <= 0.5 ? p * 2 : ZOOM_MAX ** ((p - 0.5) * 2));
 
 const view = { s: 1 / DPR, tx: 0, ty: 0, fitted: true };
+let previewedAt = 0;
 function applyView() {
+  if (view.s !== previewedAt) { previewedAt = view.s; queuePreview(); } // the preview shows the brush at the size it has on screen
   stage.style.transform = `translate(${view.tx}px,${view.ty}px) scale(${view.s})`;
   stage.classList.toggle('pixelated', view.s * DPR >= 2);
   refreshInfo();
@@ -573,7 +583,41 @@ function commitShape(a, b) {
 
 // ---------------------------------------------------------------- pointer input on the picture
 
-const touches = new Map();
+const touches = new Map(); // fingers that count: { x, y, x0, y0, t, size, far }
+
+// Resting a hand on the iPad. Measured on a third-generation Air: fingertips touch 42 to 84 px
+// across, a flat thumb 146, a palm anything from 63 to 230, so size alone can't tell them apart.
+// iPadOS cancels palm touches by itself, but only after they've landed, so until then:
+//  - a touch that lands once a stroke is well under way is the hand, not a second finger;
+//  - one that's large has to move before it paints;
+//  - if a large one is resting when a small one lands, the small one is the finger.
+const PALM = 100, SETTLED = 200, MOVED = 10; // px across, ms, px
+const palms = new Set(); // touches being ignored until they lift
+
+const sizeOf = (e) => Math.max(e.width || 0, e.height || 0);
+function follow(e) {
+  const t = touches.get(e.pointerId);
+  if (!t) return null;
+  Object.assign(t, localXY(e), { size: Math.max(t.size, sizeOf(e)) });
+  t.far = Math.max(t.far, Math.hypot(t.x - t.x0, t.y - t.y0));
+  return t;
+}
+// Take in a new touch. False if it's to be ignored.
+function land(e) {
+  if (e.isPrimary) { // a first touch: forget any whose lifting we missed
+    if (touches.size) abortActive();
+    touches.clear(); palms.clear();
+  }
+  const now = performance.now(), size = sizeOf(e), at = localXY(e), [[firstId, first] = []] = touches;
+  const ignore = () => { palms.add(e.pointerId); return false; };
+  if (size >= PALM && (palms.size || first?.size >= PALM)) return ignore(); // more of the same hand
+  if (first && touches.size === 1 && active?.kind !== 'gesture' && now - first.t > SETTLED) {
+    if (first.far > MOVED) return ignore();
+    if (first.size >= PALM && size < PALM) { palms.add(firstId); touches.delete(firstId); abortActive(); }
+  }
+  touches.set(e.pointerId, { ...at, x0: at.x, y0: at.y, t: now, size, far: 0 });
+  return true;
+}
 let active = null;       // { kind: 'stroke'|'shape'|'pick'|'pan'|'gesture', id, ... }
 let penSeen = false;     // once a pencil is used, fingers navigate instead of paint
 
@@ -584,34 +628,33 @@ function abortActive() {
   active = null;
 }
 
-// Two fingers move the picture. They zoom as well only once they clearly mean to: fingers
-// drift apart and together during any drag, so the change in the gap between them has to beat
-// the distance they've travelled. From then until they lift, they do both.
-const grip = (zoom) => ({ kind: 'gesture', zoom, f0: gestureFrame(), s0: view.s, tx0: view.tx, ty0: view.ty, trail: [] });
-function meansZoom({ f0, trail }, f) {
-  const now = performance.now();
-  trail.push({ ...f, t: now });
-  while (trail.length > 2 && now - trail[0].t > 180) trail.shift();
-  const since = (a) => [Math.abs(f.d - a.d), Math.hypot(f.cx - a.cx, f.cy - a.cy)];
-  const [gap, way] = since(trail[0]), [gapAll, wayAll] = since(f0);
-  return (gap > 14 && gap > way * 1.2) // a pinch just now, even in the middle of a long drag
-    || (gapAll > 28 && gapAll > wayAll * 1.5); // or a slow one
+// Two fingers either drag the picture or pinch it. Which one is settled in the first few
+// millimetres and holds until they lift: in a drag the fingers travel together, in a pinch the
+// gap between them changes more than its middle moves. A drag never zooms, however the fingers
+// drift. A pinch also follows the fingers, so that what's between them stays there.
+const DRAG = 24, PINCH = 20; // px of travel, or of change in the gap, that settle it
+const grip = (kind = '') => ({ kind: 'gesture', is: kind, f0: gestureFrame(), s0: view.s, tx0: view.tx, ty0: view.ty });
+function settleGesture({ f0 }, f) {
+  const gap = Math.abs(f.d - f0.d), way = Math.hypot(f.cx - f0.cx, f.cy - f0.cy);
+  if (gap >= PINCH && gap > way * 1.2) return 'pinch';
+  return way >= DRAG && way > gap ? 'drag' : '';
 }
 function moveGesture() {
   if (active?.kind !== 'gesture') return;
   active.raf = 0;
-  if (touches.size < 2) return;
-  const f = gestureFrame();
-  if (!active.zoom && meansZoom(active, f)) active = grip(true); // start from here, so nothing jumps
-  const { f0, s0, tx0, ty0, zoom } = active;
-  const s = zoom ? clamp(s0 * (f.d / f0.d), ZOOM_MIN / DPR, ZOOM_MAX / DPR) : s0;
+  if (touches.size < 2 || !active.from) return;
+  const f = gestureFrame(), { f0, s0, tx0, ty0 } = active;
+  const s = active.is === 'pinch' ? clamp(s0 * (f.d / f0.d), ZOOM_MIN / DPR, ZOOM_MAX / DPR) : s0;
   const dx = (f0.cx - tx0) / s0, dy = (f0.cy - ty0) / s0;
   Object.assign(view, { s, tx: f.cx - dx * s, ty: f.cy - dy * s, fitted: false });
   applyView();
+  // settle it only now, with this frame's movement made, and go on from here so nothing jumps
+  const is = !active.is && settleGesture(active, f);
+  if (is) active = { ...grip(is), from: active.from };
 }
 
-function gestureFrame() {
-  const [p, q] = [...touches.values()];
+function gestureFrame(of = touches) {
+  const [p, q] = [...of.values()];
   return { cx: (p.x + q.x) / 2, cy: (p.y + q.y) / 2, d: Math.hypot(p.x - q.x, p.y - q.y) || 1 };
 }
 
@@ -621,13 +664,13 @@ function localXY(e) {
 }
 
 viewport.addEventListener('pointerdown', (e) => {
-  $('#detail .fname:focus')?.blur(); // iPads keep the keyboard up otherwise
+  $('#panel input:focus')?.blur(); // iPads keep the keyboard up otherwise
   if (session || working === 'open') return; // a picture is still loading
   if (e.pointerType === 'touch') {
-    touches.set(e.pointerId, localXY(e));
+    if (!land(e)) return;
     if (touches.size === 2) {
       if (active && active.kind !== 'gesture') abortActive();
-      active = grip(false);
+      active = { ...grip(), from: { ...view } };
       return;
     }
     if (touches.size > 2 || active) return;
@@ -642,25 +685,31 @@ viewport.addEventListener('pointerdown', (e) => {
   }
   if (e.button > 0) return;
   viewport.setPointerCapture(e.pointerId);
-  const p = toDoc(e);
+  if (e.pointerType === 'touch' && sizeOf(e) >= PALM) active = { kind: 'wait', id: e.pointerId, p: toDoc(e) };
+  else begin(toDoc(e), e.pointerId);
+});
+
+// Start whatever a finger, pencil or mouse does on the picture just now.
+function begin(p, id) {
   if (palette.open) {
     // with the palette up, touching the picture picks its colour (as on the Paintbox)
-    active = { kind: 'pick', id: e.pointerId };
+    active = { kind: 'pick', id };
     setColour(doc.pick(p.x, p.y, 1));
     return;
   }
   if (state.shape === 'freehand') {
     doc.beginStroke(brush(), p);
-    active = { kind: 'stroke', id: e.pointerId };
+    active = { kind: 'stroke', id, p };
   } else {
-    active = { kind: 'shape', id: e.pointerId, a: p };
+    active = { kind: 'shape', id, a: p };
     previewShape(p, p);
   }
-});
+}
 
 viewport.addEventListener('pointermove', (e) => {
   moveRing(e);
-  if (e.pointerType === 'touch' && touches.has(e.pointerId)) touches.set(e.pointerId, localXY(e));
+  if (palms.has(e.pointerId)) return;
+  const t = e.pointerType === 'touch' ? follow(e) : null;
   if (!active) return;
   if (active.kind === 'gesture') {
     // once a frame, when both fingers have reported: one at a time, a drag looks like a pinch
@@ -668,6 +717,15 @@ viewport.addEventListener('pointermove', (e) => {
     return;
   }
   if (e.pointerId !== active.id) return;
+  if (t && active.kind === 'stroke' && t.size >= PALM && t.far < MOVED) {
+    // it has spread into something like a palm before going anywhere: hold off
+    doc.cancelStroke();
+    active = { kind: 'wait', id: active.id, p: active.p };
+  }
+  if (active.kind === 'wait') {
+    if (t.far < MOVED) return;
+    begin(active.p, active.id);
+  }
   if (active.kind === 'pan') {
     const p = localXY(e);
     Object.assign(view, { tx: active.tx0 + p.x - active.start.x, ty: active.ty0 + p.y - active.start.y, fitted: false });
@@ -685,11 +743,23 @@ viewport.addEventListener('pointermove', (e) => {
 });
 
 function pointerEnd(e) {
+  if (palms.delete(e.pointerId)) return;
+  if (active?.raf) { cancelAnimationFrame(active.raf); moveGesture(); } // the last bit of movement, before this finger goes
   touches.delete(e.pointerId);
   if (!active) return;
-  if (active.kind === 'gesture') { if (touches.size === 0) active = null; return; }
+  if (active.kind === 'gesture') {
+    // cancelled by the iPad: one of them wasn't a finger after all, so put the picture back
+    if (e.type === 'pointercancel' && active.from) {
+      Object.assign(view, active.from); applyView();
+      for (const id of touches.keys()) palms.add(id); // and the rest of them are the same hand
+      touches.clear();
+    }
+    if (touches.size === 0) active = null;
+    return;
+  }
   if (e.pointerId !== active.id) return;
   if (e.type === 'pointercancel') { abortActive(); return; }
+  if (active.kind === 'wait') begin(active.p, active.id); // a tap with a thumb after all
   if (active.kind === 'stroke') doc.endStroke();
   else if (active.kind === 'shape') commitShape(active.a, active.b || active.a);
   else if (active.kind === 'pick') commitColour();
@@ -726,8 +796,8 @@ const TOOLS = ['paint', 'airbrush', 'chalk', 'pencil', 'wash', 'smudge', 'restor
 // Green value fields: drag sideways to scrub, tap the ends to step.
 const pct = (v) => Math.round(v) + '%';
 // a colour-system component field
-const comp = (key, label, max, fmt, rate = 0.4) => ({
-  [key]: { label, min: 0, max, fmt, step: rate < 0.01 ? 0.005 : 1, get: () => state.cv[key] ?? 0, set: (v) => setComponent(key, v), scrub: (v, dx) => v + dx * rate },
+const comp = (key, label, short, max, fmt, rate = 0.4) => ({
+  [key]: { label, short, min: 0, max, fmt, step: rate < 0.01 ? 0.005 : 1, get: () => state.cv[key] ?? 0, set: (v) => setComponent(key, v), scrub: (v, dx) => v + dx * rate },
 });
 const VALS = {
   zoom: {
@@ -756,25 +826,27 @@ const VALS = {
   size: { label: 'size', min: 1, max: 500, get: () => state.size, set: (v) => set({ size: v }), fmt: (v) => Math.round(v), scrub: (v, dx) => v * Math.pow(1.012, dx), fill: (v) => Math.log(v) / Math.log(500) },
   opacity: { label: 'opacity', min: 1, max: 100, get: () => state.opacity, set: (v) => set({ opacity: v }), fmt: (v) => Math.round(v) + '%', scrub: (v, dx) => v + dx * 0.4 },
   softness: { label: 'softness', min: 0, max: 100, get: () => state.softness, set: (v) => set({ softness: v }), fmt: (v) => Math.round(v) + '%', scrub: (v, dx) => v + dx * 0.4 },
-  ...comp('hue', 'hue', 360, (v) => Math.round(v) + '°', 0.8),
-  ...comp('sat', 'saturation', 100, pct),
-  ...comp('bri', 'brightness', 100, pct),
-  ...comp('white', 'whiteness', 100, pct),
-  ...comp('black', 'blackness', 100, pct),
-  ...comp('cyan', 'cyan', 100, pct),
-  ...comp('magenta', 'magenta', 100, pct),
-  ...comp('yellow', 'yellow', 100, pct),
-  ...comp('key', 'black (K)', 100, pct),
-  ...comp('light', 'lightness', 100, pct),
-  ...comp('chroma', 'chroma', 0.37, (v) => v.toFixed(3), 0.001),
-  ...comp('okhue', 'hue', 360, (v) => Math.round(v) + '°', 0.8),
-  red: { label: 'red', min: 0, max: 255, get: () => state.colour.r, set: (v) => setColour({ ...state.colour, r: Math.round(v) }), fmt: Math.round, scrub: (v, dx) => v + dx * 0.8 },
-  green: { label: 'green', min: 0, max: 255, get: () => state.colour.g, set: (v) => setColour({ ...state.colour, g: Math.round(v) }), fmt: Math.round, scrub: (v, dx) => v + dx * 0.8 },
-  blue: { label: 'blue', min: 0, max: 255, get: () => state.colour.b, set: (v) => setColour({ ...state.colour, b: Math.round(v) }), fmt: Math.round, scrub: (v, dx) => v + dx * 0.8 },
+  ...comp('hue', 'hue', 'H', 360, (v) => Math.round(v) + '°', 0.8),
+  ...comp('sat', 'saturation', 'S', 100, pct),
+  ...comp('bri', 'brightness', 'B', 100, pct),
+  ...comp('white', 'whiteness', 'W', 100, pct),
+  ...comp('black', 'blackness', 'B', 100, pct),
+  ...comp('cyan', 'cyan', 'C', 100, pct),
+  ...comp('magenta', 'magenta', 'M', 100, pct),
+  ...comp('yellow', 'yellow', 'Y', 100, pct),
+  ...comp('key', 'black (K)', 'K', 100, pct),
+  ...comp('light', 'lightness', 'L', 100, pct),
+  ...comp('chroma', 'chroma', 'C', 0.37, (v) => v.toFixed(3), 0.001),
+  ...comp('okhue', 'hue', 'H', 360, (v) => Math.round(v) + '°', 0.8),
+  red: { label: 'red', short: 'R', min: 0, max: 255, get: () => state.colour.r, set: (v) => setColour({ ...state.colour, r: Math.round(v) }), fmt: Math.round, scrub: (v, dx) => v + dx * 0.8 },
+  green: { label: 'green', short: 'G', min: 0, max: 255, get: () => state.colour.g, set: (v) => setColour({ ...state.colour, g: Math.round(v) }), fmt: Math.round, scrub: (v, dx) => v + dx * 0.8 },
+  blue: { label: 'blue', short: 'B', min: 0, max: 255, get: () => state.colour.b, set: (v) => setColour({ ...state.colour, b: Math.round(v) }), fmt: Math.round, scrub: (v, dx) => v + dx * 0.8 },
 };
 
 const cmd = (label, attrs = '', cls = '') => `<button type="button" class="cell ${cls}" ${attrs}>${label}</button>`;
 const val = (key, cls = 'span2') => `<div class="cell val ${cls}" data-val="${key}"><span class="step">‹</span><span class="lab">${VALS[key].label}</span><span class="num"></span><span class="step">›</span></div>`;
+// a slider showing the colours it would give; the notches mark where it is
+const coloured = (key) => `<div class="cell val coloured span2" data-val="${key}" title="${VALS[key].label}"><span class="lab">${VALS[key].short}</span><span class="num"></span></div>`;
 const blank = (cls = '') => `<div class="cell blank ${cls}"></div>`;
 
 const COMMANDS = {
@@ -788,9 +860,26 @@ const COMMANDS = {
     val('size') + val('opacity') +
     cmd('', 'data-goto="paint" data-brushname', 'special span2') + blank('span2'),
   colour: () => {
-    const keys = SYSTEMS[state.system].keys, left = (i) => (keys[i] ? val(keys[i]) : blank('span2'));
-    return left(0) + val('red') + left(1) + val('green') + left(2) + val('blue') +
-      left(3) + cmd('', 'data-act="hex"', 'hex') + cmd('', 'data-act="mixmode"', 'mixmode');
+    const keys = SYSTEMS[state.system].keys, mix = cmd('', 'data-act="mixmode"', 'mixmode');
+    const hex = '<input class="hex" type="text" aria-label="Hex colour" maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="done">';
+    const put = (html, column, row) => html.replace(/^<(\w+)/, `<$1 style="grid-column: ${column}; grid-row: ${row}"`);
+    if (state.sliders === 'image' || state.sliders === 'random') {
+      // the image is as wide as it needs to be, and everything after it moves over
+      return put(state.sliders === 'random' ? '<div class="drift" role="img" aria-label="Random colours"><canvas></canvas></div>' : '<div class="well"><canvas></canvas><i hidden></i><button type="button" data-act="wellimport">choose an image to pick colours from</button></div>', 1, '1 / 5') +
+        ['red', 'green', 'blue'].map((k, i) => put(coloured(k), '2 / 4', i + 1)).join('') + put(hex, 2, 4) + put(mix, 3, 4);
+    }
+    if (state.sliders === 'space') {
+      const side = (name, columns, bottom) => {
+        if (state.viz !== 'chart' && AREAS[name].cols) return put(`<div class="cube" data-cube="${name}">
+          <div class="area solid" role="img" aria-label="${name.toUpperCase()} colours"><canvas></canvas><i></i></div><div class="depth"><span class="lab"></span><span class="num"></span></div></div>`, columns, `1 / ${bottom + 1}`);
+        const { rest } = AREAS[name], first = bottom - rest.length + 1;
+        return put(`<div class="area" data-area="${name}" role="img" aria-label="${name.toUpperCase()} colours"><canvas></canvas><i></i></div>`, columns, `1 / ${first}`) +
+          rest.map((k, i) => put(coloured(k), columns, first + i)).join('');
+      };
+      return side(state.system, '1 / 3', 4) + side('rgb', '3 / 5', 3) + put(hex, 3, 4) + put(mix, 4, 4);
+    }
+    const one = state.sliders === 'coloured' ? coloured : val, left = (i) => (keys[i] ? one(keys[i]) : blank('span2'));
+    return left(0) + one('red') + left(1) + one('green') + left(2) + one('blue') + left(3) + hex + mix;
   },
   picture: () =>
     cmd('new', 'data-act="new"') + cmd('import', 'data-act="import"') +
@@ -803,7 +892,11 @@ const COMMANDS = {
 const SUB = {
   colour: () =>
     cmd('<span class="lab">system</span><b data-sysname></b>', 'data-act="system"', 'special sys') +
-    cmd('palette', 'data-act="palette"', 'special') + blank() + blank(),
+    cmd('<span class="lab">mode</span><b data-mode></b>', 'data-act="mode"', 'special sys') +
+    // the third place is for whatever the mode needs
+    (state.sliders === 'image' ? cmd('pick image', 'data-act="wellimport"', 'special')
+      : state.sliders === 'space' ? cmd(`<span class="lab">viz</span><b data-viz>${state.viz}</b>`, 'data-act="viz"', 'special sys') : blank()) +
+    cmd('usage', 'data-act="usage" title="only the colours in this picture"'),
 };
 
 const DETAIL = {
@@ -827,7 +920,8 @@ const DETAIL = {
 };
 
 function renderPanel() {
-  $('#detail .fname:focus')?.blur(); // finish renaming before the field goes
+  if (usage.on && state.category === 'colour') countUsed(); // the picture may have changed while another tab was showing
+  $('#panel input:focus')?.blur(); // finish typing before the field goes
   $$('#cats [data-cat]').forEach((b) => b.classList.toggle('on', b.dataset.cat === state.category));
   const sub = SUB[state.category];
   $('#sub').innerHTML = sub ? sub() : '';
@@ -835,6 +929,9 @@ function renderPanel() {
   $('#cmds').innerHTML = COMMANDS[state.category]();
   $('#detail').innerHTML = DETAIL[state.category]();
   document.body.dataset.tab = state.category;
+  $('#cmds').classList.toggle('imaged', state.category === 'colour' && ['image', 'random'].includes(state.sliders));
+  if ($('#cmds .well')) showWell();
+  if ($('#cmds .drift')) showDrift();
   preview = null;
   refresh();
   if (listing && state.category === 'picture') renderFiles();
@@ -918,9 +1015,148 @@ function queuePreview() {
   if (previewCost > 6) setTimeout(draw, Math.min(250, previewCost * 5)); else draw();
 }
 
+const MODES = ['sliders', 'coloured', 'space', 'image', 'random'];
+// The colour as a set of named values, and how to turn one back: for the chosen system or RGB.
+const RGB = { keys: ['red', 'green', 'blue'], to: (v) => ({ r: Math.round(v.red), g: Math.round(v.green), b: Math.round(v.blue) }) };
+const spaceOf = (key) => (RGB.keys.includes(key) || key === 'rgb' ? RGB : SYSTEMS[state.system]);
+const valuesOf = (space) => (space === RGB ? { red: state.colour.r, green: state.colour.g, blue: state.colour.b } : state.cv);
+const setValues = (space, some) => (space === RGB ? setColour(RGB.to({ ...valuesOf(RGB), ...some })) : setComponents(some));
+
+// ----- usage: offer only the colours in the picture -----
+const usage = { on: false, colours: [], seq: -1, timer: 0, values: new Map(), version: 0 };
+const isColour = (key) => RGB.keys.includes(key) || SYSTEMS[state.system].keys.includes(key);
+function countUsed() {
+  clearTimeout(usage.timer);
+  if (usage.seq === doc.seq) return;
+  Object.assign(usage, { seq: doc.seq, colours: coloursIn(doc.base), version: usage.version + 1 });
+  usage.values.clear();
+  if (!usage.colours.length) flash('Nothing is painted yet, so there are no colours to offer');
+}
+// after painting has stopped for a moment, and only if it can be seen
+function countSoon() {
+  clearTimeout(usage.timer);
+  usage.timer = setTimeout(() => { if (usage.on && state.category === 'colour' && !active) { countUsed(); refresh(); } }, 400);
+}
+// each used colour as named values, in the chosen system or RGB
+function usedValues(space) {
+  let v = usage.values.get(space);
+  if (!v) usage.values.set(space, (v = usage.colours.map((c) => (space === RGB ? { red: c.r, green: c.g, blue: c.b } : space.from(c)))));
+  return v;
+}
+const usedSlots = (key) => slotsFor(usage.colours, usedValues(spaceOf(key)), key, VALS[key].max, state.colour);
+const UNUSED = '#b4b4b4', REACH = 22; // a finger can miss a used colour by this many px
+const slotBand = (slots, look, angle = 90) => `linear-gradient(${angle}deg, ${slots.map((c, i) => `${c ? look(c, (i + 0.5) / SLOTS) : UNUSED} calc(5px + (100% - 10px) * ${(i / SLOTS).toFixed(4)}) calc(5px + (100% - 10px) * ${((i + 1) / SLOTS).toFixed(4)})`).join(', ')})`;
+
+// Where an area's used colours are, in px: [x, y, colour]. With a hue slider below, only those
+// of about that hue, and greys, which have none.
+function usedSpots(name, w, h, now) {
+  const area = AREAS[name], space = spaceOf(name), mx = VALS[area.x].max, my = area.high ?? VALS[area.y].max, hue = area.rest[0], out = [];
+  usedValues(space).forEach((v, i) => {
+    const c = usage.colours[i], across = v[area.x] / mx, up = Math.min(1, v[area.y] / my);
+    if (area.cols) { out.push([...chartSpot(area, area.find(v), across, up, w, h), c]); return; }
+    const off = Math.abs(((v[hue] - now[hue] + 540) % 360) - 180), grey = Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b) < 10;
+    if (off <= 6 || grey) out.push([5 + across * (w - 10), 5 + (area.down ? up : 1 - up) * (h - 10), c]);
+  });
+  return out;
+}
+// Unused colours are greyed rather than left out, so the used ones can be seen in their place.
+function paintUsed(canvas, w, h, area, spots, most) {
+  canvas.width = w * DPR; canvas.height = h * DPR;
+  const g = canvas.getContext('2d'); g.scale(DPR, DPR); g.fillStyle = UNUSED;
+  if (most) { // the outline of the colours there are
+    g.beginPath(); g.moveTo(0, h);
+    for (let x = 0; x <= w; x++) g.lineTo(x, 5 + (1 - most(along(x, 0, w))) * (h - 10));
+    g.lineTo(w, h); g.fill();
+  }
+  const tw = w / (area.cols || 1), th = h / (area.rows || 1), gap = area.cols ? 1 : 0;
+  if (!most) for (let r = 0; r < (area.rows || 1); r++) for (let c = 0; c < (area.cols || 1); c++) g.fillRect(c * tw + gap, r * th + gap, tw - gap * 2, th - gap * 2);
+  const size = (area.cols ? 2 : 3.5) * (spots.length < 40 ? 1.8 : 1); // a few colours would be easy to miss
+  for (const [x, y, c] of spots) { g.fillStyle = toCss(c); g.beginPath(); g.arc(x, y, size, 0, 7); g.fill(); }
+}
+
+function showArea(el) {
+  const name = el.dataset.area, area = AREAS[name], space = spaceOf(name), now = valuesOf(space), max = { [area.x]: VALS[area.x].max, [area.y]: area.high ?? VALS[area.y].max };
+  const w = el.clientWidth, h = el.clientHeight, key = [name, w, h, ...area.rest.map((k) => now[k].toFixed(3))].join(), fresh = el.dataset.drawn !== key + usage.on + (usage.on ? usage.version : '');
+  el.dataset.drawn = key + usage.on + (usage.on ? usage.version : ''); // only the values it doesn't show change how it looks
+  const across = now[area.x] / max[area.x], up = Math.min(1, now[area.y] / max[area.y]);
+  if (fresh && usage.on) paintUsed($('canvas', el), w, h, area, (el.spots = usedSpots(name, w, h, now)), name === 'oklch' ? (p) => oklchMost(p * 100, now.okhue) / area.high : null);
+  el.classList.toggle('chart', !!area.cols);
+  if (area.cols) {
+    if (fresh && !usage.on) { paintChart($('canvas', el), w, h, area, space.to, max, Math.min(2, DPR)); }
+    const [x, y] = chartSpot(area, el.tile || area.find(now), across, up, w, h);
+    el.style.setProperty('--x', x + 'px'); el.style.setProperty('--y', y + 'px');
+    return;
+  }
+  if (fresh && !usage.on) paintArea($('canvas', el), w, h, area, space.to, now, max, name === 'oklch' ? (light) => oklchMost(light, now.okhue) : null);
+  el.style.setProperty('--x', place(across)); el.style.setProperty('--y', place(area.down ? up : 1 - up));
+}
+
+// ----- slices of the colour cube, for RGB and CMYK -----
+// Each remembers its colour exactly, and what it was slid from, for as long as it's still the
+// colour in use: so it can go down to black and come back up the same.
+const cubes = {};
+function cubeNow(name) {
+  const k = cubes[name];
+  if (k?.viz === state.viz && sameColour(k.colour, state.colour)) return k;
+  const { r, g, b } = state.colour, c = [r / 255, g / 255, b / 255];
+  return (cubes[name] = { viz: state.viz, colour: state.colour, c, base: c, L: CUBES[state.viz].level(c) });
+}
+function setCube(name, c, base, L) {
+  const [r, g, b] = c.map((v) => Math.round(clamp(v, 0, 1) * 255));
+  cubes[name] = { viz: state.viz, colour: { r, g, b }, c, base, L };
+  setColour({ r, g, b });
+}
+const levels = () => { const way = CUBES[state.viz]; return usage.colours.map((c) => ({ level: way.level([c.r / 255, c.g / 255, c.b / 255]) })); };
+const levelSlots = () => slotsFor(usage.colours, levels(), 'level', 1, state.colour);
+const SLICE = 0.035; // used colours this near the slice are shown on it
+function showCube(el) {
+  const name = el.dataset.cube, way = CUBES[state.viz], { c, base, L } = cubeNow(name), solid = $('.solid', el), depth = $('.depth', el), w = solid.clientWidth, h = solid.clientHeight;
+  const at = (p, q) => [((p + 1) / 2) * w, ((1 - q) / 2) * h], key = [state.viz, w, h, L, usage.on && usage.version].join();
+  if (solid.dataset.drawn !== key) {
+    solid.dataset.drawn = key;
+    paintCube($('canvas', solid), w, h, Math.min(2, DPR), way, L, usage.on && parseInt(UNUSED.slice(1, 3), 16));
+    if (usage.on) {
+      const all = levels(), g = $('canvas', solid).getContext('2d'), k = Math.min(2, DPR);
+      solid.spots = usage.colours.flatMap((u, i) => { if (Math.abs(all[i].level - L) > SLICE) return []; const v = [u.r / 255, u.g / 255, u.b / 255]; return [[...at(...way.spot(v, v)), u]]; });
+      for (const [x, y, u] of solid.spots) { g.fillStyle = toCss(u); g.beginPath(); g.arc(x * k, y * k, (solid.spots.length < 40 ? 6 : 3.5) * k, 0, 7); g.fill(); }
+    }
+  }
+  const [x, y] = at(...way.spot(c, base));
+  solid.style.setProperty('--x', x + 'px'); solid.style.setProperty('--y', y + 'px');
+  depth.style.background = usage.on ? slotBand(levelSlots(), toCss, 0)
+    : `linear-gradient(0deg, ${Array.from({ length: 33 }, (_, i) => `rgb(${way.slide(base, i / 32).map((v) => Math.round(v * 255))}) calc(5px + (100% - 10px) * ${i / 32})`).join(', ')})`;
+  depth.style.setProperty('--y', place(1 - L));
+  $('.lab', depth).textContent = way.label[name]; $('.num', depth).textContent = way.show[name](L);
+}
+function pickCube(el, ev) {
+  const name = el.closest('.cube').dataset.cube, way = CUBES[state.viz], r = el.getBoundingClientRect(), { base, L } = cubeNow(name);
+  const px = ev.clientX - r.left - el.clientLeft, py = ev.clientY - r.top - el.clientTop;
+  if (el.matches('.depth')) {
+    const l = 1 - along(ev.clientY, r.top + el.clientTop, el.clientHeight);
+    if (usage.on) { const c = slotNear(levelSlots(), l, REACH / el.clientHeight); if (c) setColour(c); } else setCube(name, way.slide(base, l), base, l);
+    return;
+  }
+  if (usage.on) { const c = nearSpot(el, px, py); if (c) setColour(c); return; }
+  const got = atSpot(way, clamp((px / el.clientWidth) * 2 - 1, -1, 1), clamp(1 - (py / el.clientHeight) * 2, -1, 1), L);
+  setCube(name, got.c, got.base, L);
+}
+function nearSpot(el, px, py) {
+  let best = REACH, c = null;
+  for (const [x, y, colour] of el.spots || []) { const d = Math.hypot(x - px, y - py); if (d < best) { best = d; c = colour; } }
+  return c;
+}
+
 function showVal(el) {
   const v = VALS[el.dataset.val], x = v.get();
+  if (el.classList.contains('coloured')) {
+    const space = spaceOf(el.dataset.val);
+    $('.num', el).textContent = v.fmt(x);
+    el.style.background = usage.on ? slotBand(usedSlots(el.dataset.val), toCss) : band(space.to, valuesOf(space), el.dataset.val, v.max);
+    el.style.setProperty('--x', place(x / v.max));
+    return;
+  }
   $('.num', el).textContent = v.fmt(x);
+  if (isColour(el.dataset.val)) el.style.background = usage.on ? slotBand(usedSlots(el.dataset.val), (_, p) => (p <= x / v.max ? '#93cf8a' : '#a8dba0')) : '';
   // a notch lights up over the last few pixels before the value reaches it
   if (v.notch) el.style.setProperty('--near', Math.max(0, 1 - (Math.abs(v.fill(x) - v.notch) * el.offsetWidth) / 14).toFixed(3));
   el.style.setProperty('--p', (clamp(v.fill ? v.fill(x) : (x - v.min) / (v.max - v.min), 0, 1) * 100).toFixed(1) + '%');
@@ -979,12 +1215,19 @@ function refresh() {
   $$('#panel [data-act="palette"]').forEach((b) => b.classList.toggle('on', palette.open));
   const bn = $('#panel [data-brushname]');
   if (bn) bn.textContent = `brush: ${state.tool} ›`;
-  const hex = $('#panel [data-act="hex"]');
-  if (hex) hex.textContent = toHex(state.colour);
+  const hex = $('#panel input.hex'), code = toHex(state.colour);
+  if (hex && typedAs !== code) { typedAs = null; hex.value = code; } // leave what's being typed, unless the colour has moved on
   const mm = $('#panel [data-act="mixmode"]');
   if (mm) mm.textContent = state.mixMode === 'pigment' ? 'pigment mix' : 'digital mix';
   const sn = $('#panel [data-sysname]');
   if (sn) sn.textContent = SYSTEMS[state.system].label;
+  const mo = $('#panel [data-mode]');
+  if (mo) mo.textContent = state.sliders;
+  $$('#panel [data-act="usage"]').forEach((b) => b.classList.toggle('on', usage.on));
+  $$('#panel [data-area]').forEach(showArea);
+  $$('#panel [data-cube]').forEach(showCube);
+  markWell();
+  drawDrift();
   const cc = $('#detail .chip-cur');
   if (cc) {
     cc.style.background = toCss(state.colour);
@@ -1016,22 +1259,77 @@ function refresh() {
 let dropScrub = null; // calls off the value drag in progress, putting the value back
 const mid = pannable($('#mid'), {
   cancel: () => dropScrub?.(),
+  skip: (e) => !!e.target.closest('.well:not(.empty)'), // it has its own two-finger gestures
   skipWheel: (e) => Math.abs(e.deltaY) > Math.abs(e.deltaX) && (e.target.closest('.files')?.scrollHeight ?? 0) > (e.target.closest('.files')?.clientHeight ?? 0),
 });
 
+// Coloured sliders and areas: the colour under the finger is the one you get.
+function pickFrom(el, e) {
+  el.setPointerCapture(e.pointerId);
+  const was = { cv: state.cv, colour: state.colour }, name = el.dataset.area, key = el.dataset.val, space = spaceOf(name || key);
+  const to = (ev) => {
+    if (el.closest('.cube')) { pickCube(el, ev); return; }
+    const r = el.getBoundingClientRect(), across = along(ev.clientX, r.left + el.clientLeft, el.clientWidth);
+    if (usage.on && key) { const c = slotNear(usedSlots(key), across, REACH / el.clientWidth); if (c) setColour(c); return; }
+    if (usage.on && name) {
+      const c = nearSpot(el, ev.clientX - r.left - el.clientLeft, ev.clientY - r.top - el.clientTop);
+      if (c) setColour(c);
+      return;
+    }
+    if (key) { setValues(space, { [key]: across * VALS[key].max }); return; }
+    if (el.matches('.well')) {
+      const x = well.x + clamp((ev.clientX - r.left - el.clientLeft) / el.clientWidth, 0, 1) / well.z, y = well.y + clamp((ev.clientY - r.top - el.clientTop) / el.clientHeight, 0, 1) / well.z;
+      Object.assign(well, { spot: [x, y], colour: wellColour(x, y) });
+      setColour(well.colour);
+      return;
+    }
+    const area = AREAS[name], { x, y, down, high } = area;
+    if (area.cols) {
+      const at = inChart(area, ev.clientX - r.left - el.clientLeft, ev.clientY - r.top - el.clientTop, el.clientWidth, el.clientHeight, el.tile);
+      el.tile = at.tile; // a drag stays in the tile it began in, to fine-tune
+      setValues(space, { ...area.tile(...at.tile), [x]: at.across * VALS[x].max, [y]: at.up * VALS[y].max });
+      return;
+    }
+    const d = along(ev.clientY, r.top + el.clientTop, el.clientHeight);
+    const some = { [x]: across * VALS[x].max, [y]: (down ? d : 1 - d) * (high ?? VALS[y].max) };
+    if (name === 'oklch') some.chroma = Math.min(some.chroma, oklchMost(some.light, state.cv.okhue)); // stay among the colours there are
+    setValues(space, some);
+  };
+  const stop = () => {
+    dropScrub = null; el.tile = null;
+    if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    el.removeEventListener('pointermove', to); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', cancel);
+  };
+  const up = () => { stop(); commitColour(); };
+  const cancel = () => { stop(); Object.assign(state, was); save(); refresh(); };
+  dropScrub = cancel;
+  el.addEventListener('pointermove', to); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', cancel);
+  to(e);
+}
+
 // value scrubbing
 $('#panel').addEventListener('pointerdown', (e) => {
-  const el = e.target.closest('[data-val]');
+  const el = e.target.closest('[data-val], .area, .depth, .well, .drift');
   if (!el) return;
-  e.preventDefault();
+  if (!el.matches('.empty')) e.preventDefault();
+  if (document.activeElement?.matches('input.hex')) document.activeElement.blur(); // what was typed there is settled first
+  if (el.matches('.coloured, .area, .depth, .well')) { if (!el.matches('.empty')) pickFrom(el, e); return; }
+  if (el.matches('.drift')) { dragDrift(el, e); return; }
   el.setPointerCapture(e.pointerId);
   const v = VALS[el.dataset.val], x0 = e.clientX, v0 = v.get();
   let moved = false;
+  const only = usage.on && isColour(el.dataset.val), was = { cv: state.cv, colour: state.colour };
+  const put = (x, step = 0) => {
+    x = clamp(x, v.min, v.max);
+    if (!only) { v.set(x); return; }
+    const c = slotNear(usedSlots(el.dataset.val), (step ? v0 : x) / v.max, 1, step);
+    if (c) setColour(c);
+  };
   el.classList.add('scrub');
   const move = (ev) => {
     const dx = ev.clientX - x0;
     if (Math.abs(dx) > 4) moved = true;
-    if (moved) v.set(clamp(v.scrub(v0, dx, el.offsetWidth), v.min, v.max));
+    if (moved) put(v.scrub(v0, dx, el.offsetWidth));
   };
   const stop = () => {
     dropScrub = null;
@@ -1043,7 +1341,7 @@ $('#panel').addEventListener('pointerdown', (e) => {
   };
   dropScrub = () => {
     stop();
-    if (moved) v.set(v0);
+    if (moved && only) { Object.assign(state, was); save(); refresh(); } else if (moved) v.set(v0);
     v.done?.();
   };
   const up = (ev) => {
@@ -1055,8 +1353,8 @@ $('#panel').addEventListener('pointerdown', (e) => {
         // double-click the number itself, so quick taps on − and + just keep stepping
         if (performance.now() - (el.tapped || -1e4) < 400) { v.reset(); el.tapped = 0; } else el.tapped = performance.now();
       } else if (v.nudge) v.nudge(third < 0.5 ? -1 : 1);
-      else if (third < 0.3) v.set(clamp(v0 - step, v.min, v.max));
-      else if (third > 0.7) v.set(clamp(v0 + step, v.min, v.max));
+      else if (third < 0.3) put(v0 - step, -1);
+      else if (third > 0.7) put(v0 + step, 1);
     }
     v.done?.();
     commitColour();
@@ -1114,10 +1412,12 @@ fileInput.addEventListener('change', async () => {
   doc.bctx.imageSmoothingQuality = 'high';
   doc.bctx.drawImage(img, 0, 0, doc.w, doc.h);
   img.close();
-  doc.store = doc.copy(); // the restore brush goes back to the image as it came in
+  doc.store = doc.copy(); // what the restore brush goes back to
   doc.meta = { rev: 0, dirty: true };
-  draftSoon(); refresh();
-  if (k < 1) flash(`Scaled to ${doc.w} × ${doc.h}. The original is too big to paint on.`);
+  // Keep the image as it came in as revision 1, so it can always be got back
+  const scaled = k < 1 ? ` Scaled to ${doc.w} × ${doc.h}: the original is too big to paint on.` : '';
+  if (await saveRevision()) flash(`Imported as revision 1.${scaled}`);
+  else draftSoon();
 });
 
 // Export the picture as a PNG. On an iPad this is the share sheet (Save Image, Save to Files…),
@@ -1156,24 +1456,207 @@ $('#savesheet').addEventListener('click', (e) => {
   URL.revokeObjectURL($('#savesheet img').src);
 });
 
-function editHex(btn) {
-  const input = document.createElement('input');
-  input.className = 'cell hex hexin';
-  input.value = toHex(state.colour);
-  input.setAttribute('autocapitalize', 'characters');
-  input.spellcheck = false;
-  btn.replaceWith(input);
-  input.focus(); input.select();
-  let done = false;
-  const finish = (apply) => {
-    if (done) return; done = true;
-    const c = apply && fromHex(input.value);
-    if (c) setColour(c, true);
-    renderPanel();
+// The hex field. A complete code takes effect as it's typed; Enter or leaving keeps it, and
+// Escape goes back to the colour there was.
+let typedAs = null; // the colour as of the last keystroke, while there is one
+$('#panel').addEventListener('focusin', (e) => {
+  const f = e.target;
+  if (!f.matches('input.hex')) return;
+  const was = state.colour;
+  f.select();
+  f.addEventListener('mouseup', () => { if (f.selectionStart === f.selectionEnd) f.select(); }, { once: true }); // the click may have undone that
+  const typing = () => {
+    const c = fromHex(f.value);
+    typedAs = toHex(c || state.colour);
+    if (c) setColour(c);
   };
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false); });
-  input.addEventListener('blur', () => finish(true));
+  const key = (ev) => {
+    if (ev.key === 'Escape') { typedAs = null; setColour(was); }
+    if (ev.key === 'Escape' || ev.key === 'Enter') f.blur();
+  };
+  f.addEventListener('input', typing); f.addEventListener('keydown', key);
+  f.addEventListener('blur', () => {
+    f.removeEventListener('input', typing); f.removeEventListener('keydown', key);
+    typedAs = null; scrollTo(0, 0);
+    commitColour();
+  }, { once: true });
+});
+
+// ----- picking colours from an image -----
+const well = { image: null, spot: null, colour: null, z: 1, x: 0, y: 0 }; // the image as a canvas, where it was last pressed (0 to 1), and which part is in view
+const WELL_HIGH = 1200, WELL_MOST = 12; // px it's kept at, to have detail to zoom into; and how far
+async function showWell() {
+  const el = $('#cmds .well'), img = well.image;
+  if (!el) return;
+  el.classList.toggle('empty', !img);
+  const h = el.clientHeight, w = img ? Math.max(24, Math.round((img.width / img.height) * h)) : 211;
+  $('#cmds').style.setProperty('--well', w + 2 + 'px');
+  if (img) { const c = $('canvas', el); c.width = w * DPR; c.height = h * DPR; drawWell(); }
+  mid.edges();
 }
+function drawWell() {
+  const c = $('#cmds .well canvas'), { image: img, z, x, y } = well;
+  if (!c || !img) return;
+  const g = c.getContext('2d'), W = img.width / z, H = img.height / z;
+  g.imageSmoothingEnabled = c.height / H < 3; g.imageSmoothingQuality = 'high'; // close up, show the pixels
+  g.drawImage(img, x * img.width, y * img.height, W, H, 0, 0, c.width, c.height);
+  markWell();
+}
+// Zoom so that the part of the image at (u, v) shows at (px, py), all from 0 to 1.
+function aimWell(z, u, v, px, py) {
+  well.z = clamp(z, 1, WELL_MOST);
+  const most = 1 - 1 / well.z;
+  well.x = clamp(u - px / well.z, 0, most); well.y = clamp(v - py / well.z, 0, most);
+  drawWell();
+}
+const wellAt = (x, y) => { const r = $('#cmds .well canvas').getBoundingClientRect(); return [(x - r.left) / r.width, (y - r.top) / r.height]; };
+const inWell = (e) => !!e.target.closest?.('.well:not(.empty)');
+// Two fingers on it: a pinch zooms; a drag moves it, or if all of it shows already, the menu.
+const wellTouches = new Map();
+let wellGrip = null;
+const gripWell = (is = '') => { const f = gestureFrame(wellTouches), [px, py] = wellAt(f.cx, f.cy); return { is, f0: f, z0: well.z, u: well.x + px / well.z, v: well.y + py / well.z, left: $('#mid').scrollLeft }; };
+$('#mid').addEventListener('pointerdown', (e) => {
+  if (e.pointerType !== 'touch' || !inWell(e)) return;
+  if (e.isPrimary) { wellTouches.clear(); wellGrip = null; }
+  wellTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (wellTouches.size === 2) { dropScrub?.(); wellGrip = gripWell(); }
+  if (wellTouches.size > 1) e.stopPropagation();
+}, true);
+addEventListener('pointermove', (e) => {
+  const t = wellTouches.get(e.pointerId);
+  if (!t) return;
+  t.x = e.clientX; t.y = e.clientY;
+  if (wellGrip && wellTouches.size === 2) wellGrip.raf ||= requestAnimationFrame(moveWell);
+}, true);
+function moveWell() {
+  if (!wellGrip) return;
+  wellGrip.raf = 0;
+  if (wellTouches.size !== 2 || !$('#cmds .well canvas')) return;
+  const f = gestureFrame(wellTouches), { f0, z0, u, v, is, left } = wellGrip;
+  if (is === 'pinch' || well.z > 1) aimWell(is === 'pinch' ? z0 * (f.d / f0.d) : z0, u, v, ...wellAt(f.cx, f.cy));
+  else $('#mid').scrollLeft = left - (f.cx - f0.cx);
+  const now = !is && settleGesture(wellGrip, f);
+  if (now) wellGrip = gripWell(now);
+}
+for (const t of ['pointerup', 'pointercancel']) addEventListener(t, (e) => { if (wellTouches.delete(e.pointerId)) wellGrip = null; }, true);
+$('#mid').addEventListener('wheel', (e) => {
+  if (!inWell(e) || !(e.ctrlKey || well.z > 1)) return;
+  e.preventDefault(); e.stopPropagation();
+  const [px, py] = wellAt(e.clientX, e.clientY), b = $('#cmds .well'), u = well.x + px / well.z, v = well.y + py / well.z;
+  if (e.ctrlKey) aimWell(well.z * Math.exp(-e.deltaY * 0.01), u, v, px, py);
+  else aimWell(well.z, u + e.deltaX / b.clientWidth / well.z, v + e.deltaY / b.clientHeight / well.z, px, py);
+}, { passive: false, capture: true });
+function markWell() { // the ring stays only while the colour is still the one picked there
+  const i = $('#cmds .well i');
+  if (!i) return;
+  const at = well.spot && [(well.spot[0] - well.x) * well.z, (well.spot[1] - well.y) * well.z];
+  i.hidden = !at || !sameColour(well.colour, state.colour) || at.some((v) => v < 0 || v > 1);
+  if (!i.hidden) { i.style.left = at[0] * 100 + '%'; i.style.top = at[1] * 100 + '%'; }
+}
+async function setWell(blob) {
+  const bmp = await createImageBitmap(blob), k = Math.min(1, WELL_HIGH / bmp.height, 4000 / bmp.width);
+  const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.imageSmoothingQuality = 'high'; g.drawImage(bmp, 0, 0, c.width, c.height); bmp.close();
+  Object.assign(well, { image: c, spot: null, z: 1, x: 0, y: 0 });
+  showWell();
+  return c;
+}
+const wellInput = $('#wellfile');
+wellInput.addEventListener('change', async () => {
+  const f = wellInput.files[0]; wellInput.value = '';
+  if (!f) return;
+  let c;
+  try { c = await setWell(f); } catch { flash("That image couldn't be read"); return; }
+  mid.reveal($('#cmds .well'));
+  try { await saveWell(await encodePNG(c)); } catch { /* it lasts until the page closes */ }
+});
+loadWell().then((blob) => blob && !well.image && setWell(blob)).catch(() => {});
+// the average of a few pixels, so grain in a photo doesn't decide it
+function wellColour(x, y) {
+  const { image: c } = well, r = Math.round(c.height / 160 / well.z / 1.5), X = Math.round(x * (c.width - 1)), Y = Math.round(y * (c.height - 1));
+  const x0 = Math.max(0, X - r), y0 = Math.max(0, Y - r), d = c.getContext('2d').getImageData(x0, y0, Math.min(c.width, X + r + 1) - x0, Math.min(c.height, Y + r + 1) - y0).data;
+  const sum = [0, 0, 0], n = d.length / 4;
+  for (let i = 0; i < d.length; i++) if (i % 4 < 3) sum[i % 4] += d[i];
+  const [R, G, B] = sum.map((v) => Math.round(v / n));
+  return { r: R, g: G, b: B };
+}
+
+// ----- random colours: a sheet without ends. Drag it along; press a colour to pick it -----
+const DRIFT_ROWS = 4, DRIFT_WIDE = 320;
+const drift = { sheet: null, x: 0, raf: 0, picked: null }; // x: the column at the left edge, with its fraction
+function showDrift() {
+  const c = $('#cmds .drift canvas');
+  $('#cmds').style.setProperty('--well', DRIFT_WIDE + 'px');
+  c.width = c.clientWidth * DPR; c.height = c.clientHeight * DPR;
+  drift.sheet ||= new Drift(DRIFT_ROWS);
+  mid.edges(); // refresh() draws it
+}
+function drawDrift() {
+  const c = $('#cmds .drift canvas');
+  if (!c || !drift.sheet) return;
+  const g = c.getContext('2d'), size = c.height / DRIFT_ROWS, first = Math.floor(drift.x), edge = (i) => Math.round(i * size);
+  for (let col = first, x; (x = edge(col - drift.x)) < c.width; col++) for (let row = 0; row < DRIFT_ROWS; row++) {
+    g.fillStyle = `rgb(${drift.sheet.at(col, row)})`;
+    g.fillRect(x, edge(row), edge(col + 1 - drift.x) - x, edge(row + 1) - edge(row));
+  }
+  const p = drift.picked;
+  if (!p || !sameColour(p.colour, state.colour)) return;
+  const x = edge(p.col - drift.x), y = edge(p.row), w = edge(p.col + 1 - drift.x) - x, h = edge(p.row + 1) - y;
+  for (const [style, wide] of [['rgba(0,0,0,.6)', 4], ['#fff', 2]]) { g.strokeStyle = style; g.lineWidth = wide * DPR; g.strokeRect(x + 2 * DPR, y + 2 * DPR, w - 4 * DPR, h - 4 * DPR); }
+}
+const driftCell = (el) => el.clientHeight / DRIFT_ROWS;
+function dragDrift(el, e) {
+  const gliding = !!drift.raf, from = drift.x, x0 = e.clientX, y0 = e.clientY;
+  cancelAnimationFrame(drift.raf); drift.raf = 0;
+  el.setPointerCapture(e.pointerId);
+  let moved = false, trail = [], raf = 0;
+  const move = (ev) => {
+    if (!moved && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 8) return;
+    moved = true;
+    drift.x = from - (ev.clientX - x0) / driftCell(el);
+    trail.push([performance.now(), drift.x]);
+    raf ||= requestAnimationFrame(() => { raf = 0; drawDrift(); });
+  };
+  const stop = () => {
+    dropScrub = null;
+    if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', cancel);
+  };
+  const cancel = () => { stop(); drift.x = from; drawDrift(); };
+  const up = () => {
+    stop();
+    if (moved) { glideDrift(trail); return; }
+    if (gliding) return; // that press was to stop it
+    const r = el.getBoundingClientRect(), col = Math.floor(drift.x + (x0 - r.left - el.clientLeft) / driftCell(el)), row = clamp(Math.floor((y0 - r.top - el.clientTop) / driftCell(el)), 0, DRIFT_ROWS - 1);
+    const [R, G, B] = drift.sheet.at(col, row);
+    drift.picked = { col, row, colour: { r: R, g: G, b: B } };
+    setColour(drift.picked.colour); commitColour();
+  };
+  dropScrub = cancel;
+  el.addEventListener('pointermove', move); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', cancel);
+}
+// Let go while it's moving and it runs on, slowing down, as the menu does.
+function glideDrift(trail) {
+  const ended = performance.now();
+  trail = trail.filter(([t]) => ended - t < 80);
+  if (trail.length < 2) return;
+  let last = ended, speed = (trail.at(-1)[1] - trail[0][1]) / Math.max(16, ended - trail[0][0]);
+  const glide = (now) => {
+    drift.x += speed * (now - last); speed *= 0.997 ** (now - last); last = now;
+    drawDrift();
+    drift.raf = Math.abs(speed) > 0.0006 && $('#cmds .drift') ? requestAnimationFrame(glide) : 0;
+  };
+  drift.raf = requestAnimationFrame(glide);
+}
+$('#mid').addEventListener('wheel', (e) => {
+  const el = e.target.closest('.drift');
+  if (!el || e.ctrlKey) return;
+  e.preventDefault(); e.stopPropagation();
+  cancelAnimationFrame(drift.raf); drift.raf = 0;
+  drift.x += (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) * (e.deltaMode === 1 ? 16 : 1) / driftCell(el);
+  drawDrift();
+}, { passive: false, capture: true });
 
 function act(a) {
   switch (a) {
@@ -1183,13 +1666,16 @@ function act(a) {
     case 'back': stepColour(-1); break;
     case 'fwd': stepColour(1); break;
     case 'about': showAbout(); break;
+    case 'mode': state.sliders = MODES[(MODES.indexOf(state.sliders) + 1) % MODES.length]; save(); renderPanel(); break;
     case 'system': {
       state.system = SYSTEM_ORDER[(SYSTEM_ORDER.indexOf(state.system) + 1) % SYSTEM_ORDER.length];
       syncComponents(); save(); renderPanel();
       break;
     }
     case 'mixmode': set({ mixMode: state.mixMode === 'pigment' ? 'digital' : 'pigment' }); break;
-    case 'hex': editHex($('#panel [data-act="hex"]')); break;
+    case 'viz': state.viz = VIZ[(VIZ.indexOf(state.viz) + 1) % VIZ.length]; save(); renderPanel(); break;
+    case 'wellimport': wellInput.click(); break;
+    case 'usage': usage.on = !usage.on; if (usage.on) countUsed(); refresh(); break;
     case 'new': settle().then((ok) => ok && newPicture()); break;
     case 'open': showList('open'); break;
     case 'pictures': showList('pictures'); break;
@@ -1315,4 +1801,4 @@ fit();
 if (state.fileId) openFile(state.fileId); else recoverNew(); // carry on where we left off
 addEventListener('resize', () => { clearStatusBar(); if (view.fitted) fit(); if (palette.open) palette.ensureMix(); queuePreview(); });
 
-window.quantelish = { state, doc, view, palette, get file() { return file; }, get busy() { return !!(working || session); } }; // for poking at from the console
+window.quantelish = { state, doc, view, palette, setColour, get file() { return file; }, get busy() { return !!(working || session); } }; // for poking at from the console

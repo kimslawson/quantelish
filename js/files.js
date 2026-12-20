@@ -1,7 +1,8 @@
 // Versioned files, kept in the browser (IndexedDB).
 //
 //   files: { id, name, w, h, count, modified }
-//   revs:  [id, n] → PNG bytes, n = 1 … count; 'mix' → the mixing area;
+//   revs:  [id, n] → PNG bytes, n = 1 … count; 'mix' → the mixing area; 'well' → the image
+//          colours are picked from;
 //          ['draft', id or 'new'] → unsaved changes to that file, or to a picture never saved
 //
 // Saving always appends: revisions are never rewritten, and there are no branches.
@@ -55,14 +56,19 @@ export async function getRevision(id, n) {
 }
 
 // The mixing area, kept between visits. It has no history.
-export async function loadMix() {
-  const data = (await opening) ? await read('revs', 'mix') : null;
+export const loadMix = () => loadOne('mix');
+export const saveMix = (blob) => saveOne('mix', blob);
+// and the image that colours are picked from
+export const loadWell = () => loadOne('well');
+export const saveWell = (blob) => saveOne('well', blob);
+async function loadOne(key) {
+  const data = (await opening) ? await read('revs', key) : null;
   return data ? new Blob([data], { type: 'image/png' }) : null;
 }
-export async function saveMix(blob) {
+async function saveOne(key, blob) {
   if (!(await opening)) return;
   const data = blob && await blob.arrayBuffer();
-  await tx('readwrite', (_, revs) => { data ? revs.put(data, 'mix') : revs.delete('mix'); });
+  await tx('readwrite', (_, revs) => { data ? revs.put(data, key) : revs.delete(key); });
 }
 
 // Drafts: { rev, name, w, h, data }, the picture with its unsaved changes as PNG bytes, and
