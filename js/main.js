@@ -4,7 +4,7 @@ import { coloursIn, slotsFor, slotNear, SLOTS } from './used.js';
 import { CUBES, VIZ, atSpot, paintCube } from './cube.js';
 import { Drift } from './drift.js';
 import { pannable } from './pan.js';
-import { listFiles, getFile, getRevision, addRevision, renameFile, removeFile, duplicateFile, loadDraft, saveDraft, dropDraft, loadWell, saveWell, encodePNG, lasting } from './files.js';
+import { listFiles, getFile, getRevision, addRevision, renameFile, removeFile, duplicateFile, loadDraft, dropDraft, saveWork, loadUndoList, loadUndoSteps, loadWell, saveWell, encodePNG, lasting } from './files.js';
 import { TOOL_ICONS, SHAPE_ICONS, BADGE } from './icons.js';
 import { Palette, defaultSwatches } from './palette.js';
 import {
@@ -306,10 +306,20 @@ function redo() { if (canStep() && doc.redo()) syncStore(); }
 
 // ----- autosave -----
 // Unsaved changes are kept as a draft, written a moment after painting stops, so they survive
-// a reload or a dropped tab. Nothing unsaved, no draft.
+// a reload or a dropped tab. Nothing unsaved, no draft. The undo history goes with it, or with
+// the saved revision on the artboard: only the steps that are new have to be written.
 const DRAFT_REST = 1000;  // wait for a pause this long…
 const DRAFT_MOST = 5000;  // …but while painting goes on and on, write at least this often
 let draftT = 0, draftDue = 0, drafts = Promise.resolve(); // writes and removals, strictly in turn
+const UNDO_KEPT = 80e6;   // bytes of undo steps to keep for next time, before they're squeezed
+let stepsKept = new Set(), lastStep = 0; // the numbers of the steps that are safely stored
+const stepNumber = () => (lastStep = Math.max(lastStep + 1, Date.now() * 1000)); // never used before, even by another tab
+// The newest steps that fit, undo before redo
+function stepsToKeep() {
+  let room = UNDO_KEPT;
+  const newest = (stack) => { let i = stack.length; while (i > 0 && stack[i - 1].bytes <= room) room -= stack[--i].bytes; return stack.slice(i); };
+  return { undo: newest(doc.undoStack), redo: newest(doc.redoStack) };
+}
 
 function draftSoon() {
   const now = performance.now();
@@ -322,19 +332,43 @@ function draftSoon() {
 }
 function writeDraft() {
   clearTimeout(draftT); draftT = draftDue = 0;
-  const id = file?.id, { rev, dirty } = doc.meta;
-  if (!dirty) return forgetDraft();
-  const about = { rev, name: docName(), w: doc.w, h: doc.h }, png = encodePNG(doc.base); // as it is right now
-  drafts = drafts.then(async () => saveDraft(id, { ...about, blob: await png })).catch(() => { /* no room: nothing lost but the safety net */ });
+  // everything as it is right now
+  const id = file?.id, { rev, dirty } = doc.meta, { undo, redo } = stepsToKeep(), stamp = stepNumber(), w = doc.w, h = doc.h;
+  const about = { rev, name: docName(), w, h, stamp }, png = dirty && encodePNG(doc.base);
+  const numbers = (steps) => steps.map((s) => (s.n ??= stepNumber())), list = { id, stamp, rev, dirty, w, h, undo: numbers(undo), redo: numbers(redo) };
+  drafts = drafts.then(async () => {
+    const draft = dirty ? { ...about, blob: await png } : null;
+    try {
+      await saveWork(id, draft, list, [...undo, ...redo].filter((s) => !stepsKept.has(s.n)));
+      stepsKept = new Set([...list.undo, ...list.redo]);
+    } catch { // no room for it all: the picture matters most
+      stepsKept = new Set();
+      await saveWork(id, draft, { ...list, undo: [], redo: [] }, []);
+    }
+  }).catch(() => { /* nothing lost but the safety net */ });
   return drafts;
+}
+// The history kept for this picture, if it fits what's about to be shown: the draft, or the
+// revision it names.
+async function keptHistory(id, draft, count = 0) {
+  const list = await loadUndoList().catch(() => null);
+  if (!list || list.id !== id || list.rev > count) return null;
+  return (draft ? list.dirty && draft.stamp === list.stamp : !list.dirty) ? list : null;
+}
+async function recallHistory(list) {
+  doc.meta = { rev: list.rev, dirty: list.dirty };
+  const { undo, redo } = await loadUndoSteps(list).catch(() => ({ undo: [], redo: [] }));
+  stepsKept = new Set([...undo, ...redo].map((s) => s.n));
+  doc.recall(undo, redo);
 }
 function forgetDraft() {
   clearTimeout(draftT); draftT = draftDue = 0;
   const id = file?.id;
-  drafts = drafts.then(() => dropDraft(id)).catch(() => {});
+  drafts = drafts.then(() => { stepsKept = new Set(); return dropDraft(id); }).catch(() => {});
   return drafts;
 }
-// Put a draft back on the artboard, as a change that undo can take away again.
+async function showDraft(d) { const img = await createImageBitmap(d.blob); doc.show(img); img.close(); }
+// Put a draft without its history back on the artboard, as a change that undo can take away again.
 async function recoverDraft(d) {
   const img = await createImageBitmap(d.blob);
   doc.edit((g) => { g.clearRect(0, 0, doc.w, doc.h); g.drawImage(img, 0, 0); });
@@ -344,8 +378,13 @@ async function recoverDraft(d) {
 async function recoverNew() {
   working = 'open';
   try {
-    const d = await loadDraft();
-    if (d) {
+    const d = await loadDraft(), list = await keptHistory(undefined, d);
+    if (list) {
+      if (d) suggested = d.name === 'Untitled' ? '' : d.name;
+      startPicture(list.w, list.h);
+      if (d) await showDraft(d);
+      await recallHistory(list);
+    } else if (d) {
       suggested = d.name === 'Untitled' ? '' : d.name;
       startPicture(d.w, d.h);
       await recoverDraft(d);
@@ -374,7 +413,7 @@ async function saveRevision() {
     // anything painted while it was saving is a change to the new revision
     doc.meta = { rev: file.count, dirty: doc.seq !== seq };
     doc.store = copy; storeRev = file.count;
-    if (doc.meta.dirty) draftSoon();
+    if (doc.meta.dirty) draftSoon(); else writeDraft(); // the history goes with the new revision now
     state.fileId = file.id; save();
     flash(`Saved revision ${file.count}${lasting ? '' : ' (until this page closes)'}`);
     return true;
@@ -407,7 +446,8 @@ function newPicture(name = '', size = pageSize()) {
   startPicture(...size);
   renderPanel();
 }
-async function openFile(id) {
+// `resume` carries on exactly where we were, even if that was an older revision.
+async function openFile(id, resume = false) {
   if (!(await settle())) return;
   working = 'open';
   const was = file;
@@ -416,12 +456,18 @@ async function openFile(id) {
     if (!rec) throw new Error('gone');
     file = rec;
     const draft = await loadDraft(id).catch(() => null);
-    const rev = draft ? clamp(draft.rev, 1, rec.count) : rec.count, img = await revisionImage(rev);
+    let list = await keptHistory(id, draft, rec.count);
+    if (list && !draft && !resume && list.rev !== rec.count) list = null;
+    const rev = draft || list ? clamp((draft || list).rev, 1, rec.count) : rec.count, img = await revisionImage(rev);
     startPicture(rec.w, rec.h);
     doc.show(img); doc.store = doc.copy(); storeRev = rev;
     doc.meta = { rev, dirty: false };
     state.fileId = id; save(); listing = '';
-    if (draft) await recoverDraft(draft).catch(() => {});
+    if (list) {
+      if (draft) await showDraft(draft);
+      await recallHistory(list);
+      syncStore();
+    } else if (draft) await recoverDraft(draft).catch(() => {});
   } catch {
     file = was; flash("That file couldn't be opened");
     if (doc.meta.dirty) draftSoon(); // its draft went when we set out
@@ -1798,7 +1844,7 @@ document.addEventListener('touchmove', (e) => { if (!e.target.closest('.scrolls'
 
 renderPanel();
 fit();
-if (state.fileId) openFile(state.fileId); else recoverNew(); // carry on where we left off
+if (state.fileId) openFile(state.fileId, true); else recoverNew(); // carry on where we left off
 addEventListener('resize', () => { clearStatusBar(); if (view.fitted) fit(); if (palette.open) palette.ensureMix(); queuePreview(); });
 
 window.quantelish = { state, doc, view, palette, setColour, get file() { return file; }, get busy() { return !!(working || session); } }; // for poking at from the console

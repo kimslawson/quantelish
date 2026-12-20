@@ -136,6 +136,39 @@ const tests = {
     await p.open(); await sleep(400); assert.deepEqual(await meta(), { rev: 0, dirty: false });
   },
 
+  async 'undo, redo and the colour stack are still there after reopening'(p) {
+    const lens = () => p.run('[quantelish.doc.undoStack.length, quantelish.doc.redoStack.length]'), meta = () => p.run('({ ...quantelish.doc.meta })');
+    const kept = () => p.run(`new Promise((r) => { indexedDB.open('quantelish').onsuccess = (e) => { const s = e.target.result.transaction('revs').objectStore('revs'); s.get(['undo', 'list']).onsuccess = (l) => { s.getAllKeys().onsuccess = (g) => r({ list: l.target.result && [l.target.result.undo.length, l.target.result.redo.length, l.target.result.dirty, l.target.result.rev], steps: g.target.result.filter((k) => k[0] === 'undo' && k[1] !== 'list').length }); }; }; })`);
+    const settled = async () => { const [u, r] = await lens(), m = await meta(), want = JSON.stringify({ list: [u, r, m.dirty, m.rev], steps: u + r }); let k; for (const end = Date.now() + 8000; Date.now() < end; await sleep(60)) if ((k = JSON.stringify(await kept())) === want) return; throw Error(`kept ${k}, expected ${want}`); };
+    // pictures are told apart by their exact pixels: these outlast a reload, as `seen` doesn't
+    const look = () => p.run(`(async () => [...new Uint8Array(await crypto.subtle.digest('SHA-1', ${SEEN}))].join())()`), step = (w) => p.run(`quantelish.doc.${w}()`);
+    const reopen = async () => { await settled(); const was = [await look(), await lens(), await meta()]; await p.open(); await p.until(`!quantelish.busy && quantelish.doc.undoStack.length + quantelish.doc.redoStack.length === ${was[1][0] + was[1][1]}`, 'the history to come back'); assert.deepEqual([await look(), await lens(), await meta()], was, 'just as it was left'); };
+    // a picture never saved, with every kind of stroke, left in the middle of its history
+    const looks = [await look()];
+    for (const [i, tool] of ['paint', 'airbrush', 'chalk', 'smudge', 'wash', 'eraser', 'pencil'].entries()) { await stroke(p, tool, i % 2 ? BLUE : YELLOW, [[200, 200 + i * 60], [1500, 700 - i * 40]], { pigment: i % 3 === 0, opacity: 0.8 }); looks.push(await look()); }
+    await step('undo'); await step('undo'); await p.run(`for (const r of [10, 120, 240]) quantelish.setColour({ r, g: 20, b: 30 }, true)`); await p.run('quantelish.state.si = 1; quantelish.setColour(quantelish.state.stack[1])');
+    const stack = await p.run('JSON.stringify([quantelish.state.stack, quantelish.state.si])'); await sleep(500);
+    await reopen(); assert.equal(await p.run('JSON.stringify([quantelish.state.stack, quantelish.state.si])'), stack, 'the colour stack');
+    for (let i = 4; i >= 0; i--) { await step('undo'); assert.equal(await look(), looks[i], `undo to ${i}`); }
+    assert.deepEqual(await meta(), { rev: 0, dirty: false }); await reopen(); // all undone: a blank picture that can still be redone
+    for (let i = 1; i <= 7; i++) { await step('redo'); assert.equal(await look(), looks[i], `redo to ${i}`); }
+    // saved, the history goes with the file, across the save
+    await tab(p, 'picture'); await save(p); await reopen(); assert.deepEqual(await meta(), { rev: 1, dirty: false }); await step('undo'); assert.equal(await look(), looks[6]); await reopen(); await step('redo'); assert.deepEqual(await meta(), { rev: 1, dirty: false });
+    // a trip back to an older revision is a step too, and reopening stays there
+    await stroke(p, 'paint', BLUE, [[200, 1200], [1500, 1200]]); await save(p); const two = await look(); await tab(p, 'picture');
+    await p.click('[data-val="revision"]', 0.06); await p.until('quantelish.doc.meta.rev === 1 && !quantelish.busy'); await reopen(); assert.equal((await meta()).rev, 1); await step('undo'); assert.equal(await look(), two); assert.equal((await meta()).rev, 2);
+    // a history that doesn't belong to the draft isn't used; the picture still comes back
+    await stroke(p, 'paint', YELLOW, [[200, 1400], [1500, 1400]]); await settled(); const mine = await look();
+    await p.run(`new Promise((r) => { indexedDB.open('quantelish').onsuccess = (e) => { const t = e.target.result.transaction('revs', 'readwrite'), s = t.objectStore('revs'); s.get(['undo', 'list']).onsuccess = (l) => s.put({ ...l.target.result, stamp: 1 }, ['undo', 'list']); t.oncomplete = r; }; })`);
+    await p.open(); await p.until('!quantelish.busy && quantelish.doc.meta.dirty'); assert.equal(await look(), mine); assert.deepEqual(await lens(), [1, 0]);
+    // and if a step has gone missing, the newer ones still work
+    for (let i = 0; i < 3; i++) await stroke(p, 'paint', BLUE, [[200, 300 + i * 99], [900, 300]]); await settled();
+    await p.run(`new Promise((r) => { indexedDB.open('quantelish').onsuccess = (e) => { const t = e.target.result.transaction('revs', 'readwrite'), s = t.objectStore('revs'); s.get(['undo', 'list']).onsuccess = (l) => s.delete(['undo', l.target.result.undo.at(-3)]); t.oncomplete = r; }; })`);
+    await p.open(); await p.until('!quantelish.busy && quantelish.doc.undoStack.length === 2');
+    // told not to keep the changes, nothing is left behind
+    await tab(p, 'picture'); await act(p, 'new'); await answer(p, 'alt'); await p.until('!quantelish.file'); await sleep(300); assert.deepEqual(await kept(), { steps: 0 });
+  },
+
   async 'files: name, rename, duplicate, delete'(p) {
     await tab(p, 'picture');
     await p.click('.fname'); await p.type('Boats', 'Enter');
@@ -148,7 +181,7 @@ const tests = {
     await act(p, 'delete'); await answer(p, 'ok'); await p.until(`document.querySelectorAll('.files button').length === 1`);
     assert.deepEqual(await files(p), ['Boats']);
     assert.equal(await p.run('quantelish.file.name'), 'Boats', 'the open picture was left alone');
-    const left = await p.run(`new Promise((r) => { indexedDB.open('quantelish').onsuccess = (e) => { e.target.result.transaction('revs').objectStore('revs').getAllKeys().onsuccess = (g) => r(g.target.result.length); }; })`);
+    const left = await p.run(`new Promise((r) => { indexedDB.open('quantelish').onsuccess = (e) => { e.target.result.transaction('revs').objectStore('revs').getAllKeys().onsuccess = (g) => r(g.target.result.filter((k) => k[0] !== 'undo').length); }; })`);
     assert.equal(left, 2, 'deleting a file deletes its revisions');
   },
 

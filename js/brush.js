@@ -666,6 +666,12 @@ export class Surface {
   undo() { return this.swap(this.undoStack, this.redoStack); }
   redo() { return this.swap(this.redoStack, this.undoStack); }
 
+  // Put back a history kept from before. It has to belong to just this picture.
+  recall(undo, redo) {
+    this.undoStack = undo; this.redoStack = redo;
+    this.onchange?.();
+  }
+
   // Start afresh on blank paper, with no history.
   reset(w, h) {
     this.w = Math.round(w); this.h = Math.round(h);

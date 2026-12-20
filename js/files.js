@@ -3,7 +3,9 @@
 //   files: { id, name, w, h, count, modified }
 //   revs:  [id, n] → PNG bytes, n = 1 … count; 'mix' → the mixing area; 'well' → the image
 //          colours are picked from;
-//          ['draft', id or 'new'] → unsaved changes to that file, or to a picture never saved
+//          ['draft', id or 'new'] → unsaved changes to that file, or to a picture never saved;
+//          ['undo', 'list'] → what the undo history belongs to, and the order of its steps;
+//          ['undo', n] → one step of it
 //
 // Saving always appends: revisions are never rewritten, and there are no branches.
 // Where IndexedDB isn't available, files live in memory and last until the page closes.
@@ -78,13 +80,55 @@ export async function loadDraft(id) {
   const d = (await opening) ? await read('revs', draftKey(id)) : null;
   return d ? { ...d, blob: new Blob([d.data], { type: 'image/png' }) } : null;
 }
-export async function saveDraft(id, { blob, ...about }) {
-  if (!(await opening)) return;
-  const data = await blob.arrayBuffer();
-  await tx('readwrite', (_, revs) => { revs.put({ ...about, data }, draftKey(id)); });
-}
 export async function dropDraft(id) {
-  if (await opening) await tx('readwrite', (_, revs) => { revs.delete(draftKey(id)); });
+  if (await opening) await tx('readwrite', (_, revs) => { revs.delete(draftKey(id)); revs.delete(UNDO_LIST); revs.delete(UNDO_STEPS()); });
+}
+
+// The undo history, of one picture only: the last to be changed. A step is worth nothing, or
+// worse, on any picture but the one it was made on, so it's written together with the draft, all
+// or nothing, and both carry the same stamp. With nothing unsaved there's no draft, and it
+// belongs to the revision in the list.
+//   list: { id, stamp, rev, dirty, w, h, undo: [n…], redo: [n…] }, the next to use at the end
+const UNDO_LIST = ['undo', 'list'], UNDO_STEPS = () => IDBKeyRange.bound(['undo', 0], ['undo', Infinity]);
+export async function saveWork(id, draft, list, steps) {
+  if (!(await opening)) return;
+  const { blob, ...about } = draft || {}, data = draft && await blob.arrayBuffer(), packed = await Promise.all(steps.map(pack));
+  await tx('readwrite', (_, revs) => {
+    if (draft) revs.put({ ...about, data }, draftKey(id)); else revs.delete(draftKey(id));
+    revs.put(list, UNDO_LIST);
+    packed.forEach((s, i) => revs.put(s, ['undo', steps[i].n]));
+    const keep = new Set([...list.undo, ...list.redo]), rq = revs.getAllKeys(UNDO_STEPS());
+    rq.onsuccess = () => { for (const k of rq.result) if (!keep.has(k[1])) revs.delete(k); };
+  });
+}
+export const loadUndoList = async () => ((await opening) ? read('revs', UNDO_LIST) : null);
+export async function loadUndoSteps({ undo, redo }) {
+  const found = new Map();
+  await tx('readonly', (_, revs) => { for (const n of [...undo, ...redo]) revs.get(['undo', n]).onsuccess = (e) => { if (e.target.result) found.set(n, e.target.result); }; });
+  // if any are missing, those beyond them are no use
+  const whole = (ns) => Promise.all(ns.slice(ns.findLastIndex((n) => !found.has(n)) + 1).map((n) => unpack(n, found.get(n))));
+  return { undo: await whole(undo), redo: await whole(redo) };
+}
+// A step's squares are one colour, kept as a number, or pixels: those are run together and squeezed.
+async function pack({ tiles, px, bytes, meta }) {
+  const full = px.filter((p) => typeof p !== 'number');
+  const joined = () => {
+    const all = new Uint32Array(full.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const p of full) { all.set(p, at); at += p.length; }
+    return all.buffer;
+  };
+  const about = { tiles, flat: px.map((p) => (typeof p === 'number' ? p : null)), sizes: full.map((p) => p.length), bytes, meta };
+  if (!full.length) return { ...about, data: null };
+  try { return { ...about, data: await inWorker({ raw: joined() }), squeezed: true }; }
+  catch { return { ...about, data: joined() }; } // an older browser: as it is. (The worker kept the first copy)
+}
+async function unpack(n, { tiles, flat, sizes, bytes, meta, data, squeezed }) {
+  if (squeezed) data = await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
+  let at = 0, i = 0;
+  // each square gets its own memory, so that dropping one step frees it
+  const px = flat.map((f) => { if (f !== null) return f; const size = sizes[i++], p = new Uint32Array(data, at * 4, size).slice(); at += size; return p; });
+  return { n, tiles, px, bytes, meta };
 }
 
 // Append a revision (creating the file if it's new) and return the updated file record.
@@ -114,21 +158,23 @@ export async function addRevision({ id, name, w, h }, blob) {
 // Canvas → PNG blob. Encoding happens in a worker: canvas.toBlob waits for the browser to be
 // idle, which can take seconds. It's still the fallback where workers can't draw.
 let worker, job = 0;
+async function inWorker(what) { // hands over what it's given
+  worker ??= new Worker(new URL('encoder.js', import.meta.url));
+  const id = ++job, w = worker;
+  return new Promise((resolve, reject) => {
+    const onMsg = ({ data }) => {
+      if (data.id !== id) return;
+      stop(); data.bytes ? resolve(data.bytes) : reject(new Error(data.error));
+    };
+    const onErr = (e) => { stop(); reject(e); };
+    const stop = () => { w.removeEventListener('message', onMsg); w.removeEventListener('error', onErr); };
+    w.addEventListener('message', onMsg); w.addEventListener('error', onErr);
+    w.postMessage({ id, ...what }, Object.values(what));
+  });
+}
 export async function encodePNG(canvas) {
   try {
-    worker ??= new Worker(new URL('encoder.js', import.meta.url));
-    const img = await createImageBitmap(canvas), id = ++job, w = worker;
-    const bytes = await new Promise((resolve, reject) => {
-      const onMsg = ({ data }) => {
-        if (data.id !== id) return;
-        stop(); data.bytes ? resolve(data.bytes) : reject(new Error(data.error));
-      };
-      const onErr = (e) => { stop(); reject(e); };
-      const stop = () => { w.removeEventListener('message', onMsg); w.removeEventListener('error', onErr); };
-      w.addEventListener('message', onMsg); w.addEventListener('error', onErr);
-      w.postMessage({ id, img }, [img]);
-    });
-    return new Blob([bytes], { type: 'image/png' });
+    return new Blob([await inWorker({ img: await createImageBitmap(canvas) })], { type: 'image/png' });
   } catch {
     const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
     if (!blob) throw new Error('could not encode the picture');
@@ -154,6 +200,8 @@ export async function removeFile(id) {
     files.delete(id);
     revs.delete(IDBKeyRange.bound([id, 0], [id, Infinity]));
     revs.delete(draftKey(id));
+    const rq = revs.get(UNDO_LIST);
+    rq.onsuccess = () => { if (rq.result?.id === id) { revs.delete(UNDO_LIST); revs.delete(UNDO_STEPS()); } };
   });
 }
 
