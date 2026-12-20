@@ -2,9 +2,10 @@
   <!-- for small sizes; icon.svg is the detailed drawing for 128 px and up -->
   <rect width="64" height="64" rx="12" fill="#555"/>
   <g transform="translate(32 32) scale(1.6) translate(-20.5 -18)">
-    <mask id="cut"><path fill="#fff" d="M-30-30h104v104H-30z"/><path d="M19.5 16.5 26 23.7" stroke="#000" stroke-width="5.8" stroke-linecap="round"/><path d="M24.6 25.3 27.9 22.3c3.3.8 5.5 2.9 6.1 5.7.5 2.3 1.5 3.7 3.2 4.7-4.8 1.5-11.4-.8-12.6-7.4z" stroke="#000" stroke-width="3.0" stroke-linejoin="round"/></mask>
+    <linearGradient id="paint" gradientUnits="userSpaceOnUse" x1="33.5" y1="25.4" x2="27.7" y2="30.6"><stop offset="0.00" stop-color="#e8263c"/><stop offset="0.17" stop-color="#ef5534"/><stop offset="0.33" stop-color="#f99728"/><stop offset="0.50" stop-color="#dacd2b"/><stop offset="0.67" stop-color="#6cb160"/><stop offset="0.83" stop-color="#288da1"/><stop offset="1.00" stop-color="#1c62e0"/></linearGradient>
+    <mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="48" height="48"><path fill="#fff" d="M-30-30h104v104H-30z"/><path d="M19.5 16.5 26 23.7" stroke="#000" stroke-width="5.8" stroke-linecap="round"/><path d="M24.6 25.3 27.9 22.3c3.3.8 5.5 2.9 6.1 5.7.5 2.3 1.5 3.7 3.2 4.7-4.8 1.5-11.4-.8-12.6-7.4z" stroke="#000" stroke-width="3.0" stroke-linejoin="round"/></mask>
     <circle cx="20.5" cy="18" r="11.5" fill="none" stroke="#f4f4f4" stroke-width="4.6" mask="url(#cut)"/>
     <path d="M19.5 16.5 26 23.7" fill="none" stroke="#f4f4f4" stroke-width="2.8" stroke-linecap="round"/>
-    <path fill="#f4f4f4" d="M24.6 25.3 27.9 22.3c3.3.8 5.5 2.9 6.1 5.7.5 2.3 1.5 3.7 3.2 4.7-4.8 1.5-11.4-.8-12.6-7.4z"/>
+    <path fill="url(#paint)" d="M24.6 25.3 27.9 22.3c3.3.8 5.5 2.9 6.1 5.7.5 2.3 1.5 3.7 3.2 4.7-4.8 1.5-11.4-.8-12.6-7.4z"/>
   </g>
 </svg>
