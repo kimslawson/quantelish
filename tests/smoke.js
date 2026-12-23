@@ -30,7 +30,7 @@ const tests = {
   async 'every tool paints, and undo and redo are exact'(p) {
     await stroke(p, 'paint', BLUE, [[200, 400], [2400, 400]]);
     let n = await remember(p);
-    for (const tool of ['paint', 'airbrush', 'chalk', 'pencil', 'wash', 'smudge', 'restore', 'eraser']) for (const pigment of [false, true]) {
+    for (const tool of ['paint', 'airbrush', 'chalk', 'pencil', 'tint', 'smudge', 'restore', 'eraser']) for (const pigment of [false, true]) {
       await stroke(p, tool, YELLOW, [[300 + (n + 1) * 110, 250], [340 + (n + 1) * 110, 560]], { pigment });
       assert.ok((await differs(p, n)).count > 100, `${tool} changed nothing`);
       n = await remember(p);
@@ -145,7 +145,7 @@ const tests = {
     const reopen = async () => { await settled(); const was = [await look(), await lens(), await meta()]; await p.open(); await p.until(`!quantelish.busy && quantelish.doc.undoStack.length + quantelish.doc.redoStack.length === ${was[1][0] + was[1][1]}`, 'the history to come back'); assert.deepEqual([await look(), await lens(), await meta()], was, 'just as it was left'); };
     // a picture never saved, with every kind of stroke, left in the middle of its history
     const looks = [await look()];
-    for (const [i, tool] of ['paint', 'airbrush', 'chalk', 'smudge', 'wash', 'eraser', 'pencil'].entries()) { await stroke(p, tool, i % 2 ? BLUE : YELLOW, [[200, 200 + i * 60], [1500, 700 - i * 40]], { pigment: i % 3 === 0, opacity: 0.8 }); looks.push(await look()); }
+    for (const [i, tool] of ['paint', 'airbrush', 'chalk', 'smudge', 'tint', 'eraser', 'pencil'].entries()) { await stroke(p, tool, i % 2 ? BLUE : YELLOW, [[200, 200 + i * 60], [1500, 700 - i * 40]], { pigment: i % 3 === 0, opacity: 0.8 }); looks.push(await look()); }
     await step('undo'); await step('undo'); await p.run(`for (const r of [10, 120, 240]) quantelish.setColour({ r, g: 20, b: 30 }, true)`); await p.run('quantelish.state.si = 1; quantelish.setColour(quantelish.state.stack[1])');
     const stack = await p.run('JSON.stringify([quantelish.state.stack, quantelish.state.si])'); await sleep(500);
     await reopen(); assert.equal(await p.run('JSON.stringify([quantelish.state.stack, quantelish.state.si])'), stack, 'the colour stack');
@@ -222,9 +222,78 @@ const tests = {
     await p.run('quantelish.doc.choose(1)'); await p.run(`(() => { const d = quantelish.doc; d.beginStroke({ tool: 'eraser', size: 80, softness: 0.3, opacity: 0.7, colour: { r: 0, g: 0, b: 0 } }, { x: 300, y: 100, pressure: 1 }); d.strokeTo({ x: 330, y: 300, pressure: 1 }); d.flush(); })()`);
     const shown = await p.run(`[...document.querySelector('#stage .s-view').getContext('2d').getImageData(312, 190, 1, 1).data]`);
     await p.run('quantelish.doc.endStroke()'); (await p.run(`[...quantelish.doc.bctx.getImageData(312, 190, 1, 1).data]`)).forEach((v, k) => near(v, shown[k], 2, 'as shown'));
+    // an image as a layer: above the chosen one, scaled to fit, in the middle, and undone in one step
+    const layers = await count(), steps = await p.run('quantelish.doc.undoStack.length');
+    await p.run(`(async () => { const c = document.createElement('canvas'); c.width = 1600; c.height = 500; const g = c.getContext('2d'); g.fillStyle = '#2048c8'; g.fillRect(0, 0, 1600, 500);
+      const t = new DataTransfer(); t.items.add(new File([await new Promise((r) => c.toBlob(r))], 'Sea.png', { type: 'image/png' })); const f = document.querySelector('#layerfile'); f.files = t.files; f.dispatchEvent(new Event('change')); })()`);
+    await p.until(`quantelish.doc.layers.length === ${layers + 1}`, 'the new layer');
+    assert.deepEqual(await p.run('[quantelish.doc.active, quantelish.doc.layer.name, quantelish.doc.undoStack.length]'), [2, 'Sea', steps + 1]);
+    const at = (x, y) => p.run(`[...quantelish.doc.copyOf(quantelish.doc.layer).getContext('2d').getImageData(${x}, ${y}, 1, 1).data].join()`); // as it's placed on the picture
+    assert.deepEqual([await at(400, 250), await at(400, 130), await at(400, 115)], ['32,72,200,255', '32,72,200,255', '0,0,0,0'], 'as wide as the picture, in the middle');
+    assert.deepEqual(await p.run('[quantelish.doc.layer.canvas.width, quantelish.doc.layer.canvas.height, JSON.stringify(quantelish.doc.layer.rect)]'), [1600, 500, JSON.stringify({ x: 0, y: 125, w: 800, h: 250 })], 'kept at its own size');
+    await stroke(p, 'eraser', BLUE, [[300, 250], [500, 250]], { size: 60 }); await stroke(p, 'restore', BLUE, [[300, 250], [500, 250]], { size: 80 }); assert.equal(await at(400, 250), '32,72,200,255', 'restore brings the image back');
+    for (let i = 0; i < 3; i++) await step('undo'); assert.equal(await count(), layers, 'undone');
     // a hidden layer can't be painted on; and there's a most layers there can be
     await p.run('quantelish.doc.show(1, false)'); const before = await snap(); await p.drag([500, 400], [700, 500]); await same(before, 'nothing painted on the hidden layer');
     const most = await p.run('quantelish.doc.mostLayers'); for (let i = await count(); i < most + 1; i++) await L('add'); assert.equal(await count(), most);
+  },
+
+  async 'layers: blend modes, and resizing that loses nothing'(p) {
+    await p.run('quantelish.doc.reset(800, 500)');
+    await stroke(p, 'paint', BLUE, [[0, 150], [800, 150]], { size: 100 });
+    await tab(p, 'picture'); await act(p, 'layers');
+    // stripes a pixel wide, at twice the picture's size
+    await p.run(`(async () => { const c = document.createElement('canvas'); c.width = 1600; c.height = 1000; const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, 1600, 1000); g.fillStyle = '#000'; for (let x = 0; x < 1600; x += 2) g.fillRect(x, 0, 1, 1000);
+      const t = new DataTransfer(); t.items.add(new File([await new Promise((r) => c.toBlob(r))], 'Stripes.png', { type: 'image/png' })); const f = document.querySelector('#layerfile'); f.files = t.files; f.dispatchEvent(new Event('change')); })()`);
+    await p.until('quantelish.doc.layers.length === 2', 'the image layer');
+    const rect = () => p.run('JSON.stringify(quantelish.doc.rectOf(quantelish.doc.layer))'), R = (x, y, w, h) => JSON.stringify({ x, y, w, h });
+    assert.equal(await rect(), R(0, 0, 800, 500), 'fitted'); assert.equal(await p.run('quantelish.doc.layer.canvas.width'), 1600, 'at its own size');
+    const seen = (x, y) => p.run(`[...quantelish.doc.flatten().getContext('2d').getImageData(${x}, ${y}, 1, 1).data.slice(0, 3)].join()`);
+    const type = async (k, v) => { await p.run(`(() => { const f = document.querySelector('[data-rect="${k}"]'); f.value = '${v}'; f.dispatchEvent(new Event('change', { bubbles: true })); })()`); };
+    await p.click('[data-layers="resize"]'); assert.ok(await p.run(`!!document.querySelector('.lyr-rect') && !document.querySelector('#handles').hidden`), 'handles and numbers');
+    assert.equal(await p.run(`document.querySelector('[data-rect="w"]').value`), '800');
+    // typed in: full size, one to one
+    const steps = await p.run('quantelish.doc.undoStack.length');
+    for (const [k, v] of [['w', 1600], ['h', 1000], ['x', -401], ['y', -250]]) await type(k, v);
+    assert.equal(await rect(), R(-401, -250, 1600, 1000)); assert.equal(await p.run('quantelish.doc.undoStack.length'), steps + 4, 'a step each');
+    const sharp = async (what) => { for (let x = 300; x < 306; x++) assert.equal(await seen(x, 300), (x + 401) % 2 ? '255,255,255' : '0,0,0', `${what}: pixel ${x}`); };
+    await sharp('one to one');
+    // made tiny and big again, it's just as sharp: nothing was lost
+    await type('w', 7); await type('h', 5); await type('w', 1600); await type('h', 1000); await sharp('after shrinking');
+    for (let i = 0; i < 8; i++) await p.run('quantelish.doc.undo()'); assert.equal(await rect(), R(0, 0, 800, 500), 'undone');
+    // sums, as in Affinity: worked out, rounded to whole pixels; anything else changes nothing
+    for (const [k, typed, want] of [['w', '800/2', R(0, 0, 400, 500)], ['h', '*2', R(0, 0, 400, 1000)], ['x', '(120 + 40) * 1.5', R(240, 0, 400, 1000)], ['x', '300px − 12', R(288, 0, 400, 1000)], ['y', '-25.4', R(288, -25, 400, 1000)], ['w', '+ 10px', R(288, -25, 410, 1000)], ['w', '2 × 3 ÷ 4', R(288, -25, 2, 1000)]]) {
+      await type(k, typed); assert.equal(await rect(), want, typed);
+    }
+    for (const bad of ['alert(1)', '2+', '(3', '1/0', 'w*2', '0']) { await type('w', bad); assert.equal(await rect(), R(288, -25, 2, 1000), bad); assert.equal(await p.run(`document.querySelector('[data-rect="w"]').value`), '2', 'shown as it is'); }
+    for (let i = 0; i < 7; i++) await p.run('quantelish.doc.undo()'); assert.equal(await rect(), R(0, 0, 800, 500), 'a step each');
+    // handles: a corner keeps the shape, a side stretches, inside moves; one step each
+    await p.run('quantelish.doc.move(1, { x: 300, y: 200, w: 200, h: 125 }, quantelish.doc.describe())');
+    const handle = (h) => p.run(`(() => { const b = document.querySelector('#handles [data-h="${h}"]').getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`), s = await p.run('quantelish.view.s');
+    let [hx, hy] = await handle('se'); await p.drag([hx, hy], [hx + 30, hy + 5], [hx + 100 * s, hy + 20 * s]); assert.equal(await rect(), R(300, 200, 300, 188), 'the corner keeps its shape');
+    [hx, hy] = await handle('w'); await p.drag([hx, hy], [hx - 10, hy], [hx - 50 * s, hy]); assert.equal(await rect(), R(250, 200, 350, 188), 'a side stretches');
+    const mid = await p.run(`(() => { const b = document.querySelector('#handles .hbox').getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
+    await p.drag(mid, [mid[0] + 10, mid[1]], [mid[0] - 40 * s, mid[1] + 30 * s]); assert.equal(await rect(), R(210, 230, 350, 188), 'moved');
+    await p.run('quantelish.doc.undo()'); assert.equal(await rect(), R(250, 200, 350, 188), 'one step');
+    // the numbers say where it is, and keep out of its way
+    const boxes = () => p.run(`['.hbox', '.htip'].map((s) => { const b = document.querySelector('#handles ' + s).getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; })`);
+    const apart = ([a, b]) => a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
+    assert.equal(await p.run(`document.querySelector('#handles .htip').textContent`), 'x 250  y 200  w 350  h 188');
+    for (const r of [[250, 200, 350, 188], [0, 0, 800, 420], [0, 80, 800, 420], [-20, -20, 840, 540]]) { await p.run(`quantelish.doc.move(1, ${R(...r)})`); assert.ok(apart(await boxes()) || r[2] > 800, `clear of ${r}`); }
+    // blend: the right of the button goes on, the left back
+    await p.click('[data-layers="blend"]', 0.9); assert.equal(await p.run('quantelish.doc.layer.blend'), 'multiply');
+    assert.equal(await p.run(`getComputedStyle(quantelish.doc.layer.canvas).mixBlendMode`), 'multiply');
+    await p.run('quantelish.doc.move(1, { x: 0, y: 0, w: 800, h: 500 })');
+    const top = await p.run('[...quantelish.doc.copyOf(quantelish.doc.layer).getContext(\'2d\').getImageData(300, 150, 1, 1).data]'), got = (await seen(300, 150)).split(',').map(Number);
+    [40, 72, 200].forEach((b, k) => near(got[k], (top[k] * b) / 255, 2, 'multiplied'));
+    await p.click('[data-layers="blend"]', 0.1); assert.equal(await p.run('quantelish.doc.layer.blend'), 'normal');
+    // painting fixes it at its size, and one undo puts it back as it was
+    await p.click('[data-layers="resize"]'); await p.run(`quantelish.doc.move(1, ${R(100, 50, 400, 250)}, quantelish.doc.describe())`);
+    await stroke(p, 'paint', YELLOW, [[150, 100], [300, 100]]); assert.deepEqual(await p.run('[quantelish.doc.layer.rect, quantelish.doc.layer.canvas.width]'), [null, 800]);
+    await p.run('quantelish.doc.undo()'); assert.deepEqual(await p.run('[JSON.stringify(quantelish.doc.layer.rect), quantelish.doc.layer.canvas.width]'), [R(100, 50, 400, 250), 1600]);
+    // and all of it lasts through saving and reopening
+    await p.click('[data-layers="blend"]', 0.9); await save(p); await p.open(); await p.until('!quantelish.busy && quantelish.file');
+    assert.deepEqual(await p.run('[JSON.stringify(quantelish.doc.layers[1].rect), quantelish.doc.layers[1].blend, quantelish.doc.layers[1].canvas.width]'), [R(100, 50, 400, 250), 'multiply', 1600]);
   },
 
   async 'files: name, rename, duplicate, delete'(p) {
@@ -246,7 +315,7 @@ const tests = {
   async 'the mixing area survives resizing and reloading'(p) {
     const paint = `(() => { const m = quantelish.palette.mix; if (!m) return 0; return m.bctx.getImageData(0, 0, m.w, m.h).data.filter((v, i) => i % 4 === 3 && v > 127).length; })()`;
     const show = async () => { await p.click('#persist [data-act="palette"]'); await sleep(350); };
-    await show(); await set(p, { tool: 'wash', size: 40 }); // a tool that can't work there must still paint
+    await show(); await set(p, { tool: 'tint', size: 40 }); // a tool that can't work there must still paint
     const b = await p.run(`(() => { const r = document.querySelector('.pal-mix').getBoundingClientRect(); return [r.left, r.right]; })()`);
     await p.drag([b[0] + 30, 250], [(b[0] + b[1]) / 2, 250], [b[1] - 30, 250]);
     const before = await p.run(paint); assert.ok(before > 5000, 'paint went down');

@@ -8,7 +8,7 @@
 //          ['undo', n] → one step of it
 //
 // A picture is PNG bytes if it's one plain layer, or else { layers: [{ id, name, visible,
-// opacity, data }], active }, each layer's data PNG bytes. Here it comes and goes as
+// opacity, blend, rect, data }], active }, each layer's data PNG bytes at the layer's own size. Here it comes and goes as
 // { layers: [{ …, blob }], active }.
 //
 // Saving always appends: revisions are never rewritten, and there are no branches.
@@ -69,7 +69,7 @@ function unstored(data) {
 // bytes, not Blobs: older iPads lose stored Blobs
 async function storable({ layers, active }) {
   const [only] = layers;
-  if (layers.length === 1 && only.id === PLAIN.id && only.name === PLAIN.name && only.visible && only.opacity === 1) return only.blob.arrayBuffer();
+  if (layers.length === 1 && only.id === PLAIN.id && only.name === PLAIN.name && only.visible && only.opacity === 1 && !only.rect && (only.blend ?? 'normal') === 'normal') return only.blob.arrayBuffer();
   return { active, layers: await Promise.all(layers.map(async ({ blob, ...l }) => ({ ...l, data: await blob.arrayBuffer() }))) };
 }
 
@@ -138,7 +138,7 @@ function squares(e, each) {
 async function pack({ n, ...step }) {
   const sets = []; squares(step, (s) => sets.push(s));
   const px = sets.flatMap((s) => s.px), full = px.filter((p) => typeof p !== 'number');
-  const shape = (e) => (e.group ? { ...e, group: e.group.map(shape) } : e.layers ? { ...e, content: Object.fromEntries(Object.entries(e.content).map(([k, c]) => [k, { tiles: c.tiles, bytes: c.bytes }])) } : (({ px: _, ...rest }) => rest)(e));
+  const shape = (e) => (e.group ? { ...e, group: e.group.map(shape) } : e.layers ? { ...e, content: Object.fromEntries(Object.entries(e.content).map(([k, c]) => [k, { tiles: c.tiles, bytes: c.bytes, w: c.w, h: c.h }])) } : (({ px: _, ...rest }) => rest)(e));
   const joined = () => {
     const all = new Uint32Array(full.reduce((n, p) => n + p.length, 0));
     let at = 0;

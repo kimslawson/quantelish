@@ -12,7 +12,7 @@ export const TOOL_ICONS = {
   chalk: svg('<path d="M14.2 3.2l6.6 6.6-7 7-6.6-6.6z"/><path d="M11 6.4l6.6 6.6"/><path d="M2.5 20.5h15" stroke-width="2.6" stroke-dasharray=".1 3.6"/>'),
   pencil: svg('<path d="M3.5 20.5l1.3-5.2L16.3 3.8l3.9 3.9L8.7 19.2z"/><path d="M13.6 6.5l3.9 3.9"/><path class="f" d="M3.5 20.5l.7-2.8 2.1 2.1z"/>'),
   // a drop of thin colour, half full
-  wash: svg('<path d="M12 2.8c3.8 4.6 6.4 7.8 6.4 11.4a6.4 6.4 0 0 1-12.8 0C5.6 10.6 8.2 7.4 12 2.8z"/><path class="f" d="M5.8 13.6c2-1.4 4.2-1.2 6.2 0s4.2 1.4 6.2 0a6.3 6.3 0 0 1-12.4 0z"/>'),
+  tint: svg('<path d="M12 2.8c3.8 4.6 6.4 7.8 6.4 11.4a6.4 6.4 0 0 1-12.8 0C5.6 10.6 8.2 7.4 12 2.8z"/><path class="f" d="M5.8 13.6c2-1.4 4.2-1.2 6.2 0s4.2 1.4 6.2 0a6.3 6.3 0 0 1-12.4 0z"/>'),
   // a fingertip dragging paint
   smudge: svg('<g transform="rotate(38 14 8)"><path d="M10.2 1v10.2a3.8 3.8 0 0 0 7.6 0V1"/><path d="M12.2 11.4a1.8 1.8 0 0 0 3.6 0V9.2h-3.6z" stroke-width="1.3"/></g><path d="M2.5 17.5c3-2.2 5 1.4 8.2-.4M4.5 21.3c3.6-2 6 1.2 10-.8 2-1 3.6-.8 5.5-.2"/>'),
   // a block eraser lifting paint off the line

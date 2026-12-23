@@ -1,8 +1,9 @@
-import { Surface } from './brush.js';
+import { Surface, BLENDS } from './brush.js';
 import { AREAS, band, along, place, paintArea, paintChart, inChart, chartSpot } from './picker.js';
 import { coloursIn, slotsFor, slotNear, SLOTS } from './used.js';
 import { CUBES, VIZ, atSpot, paintCube } from './cube.js';
 import { Drift } from './drift.js';
+import { calc } from './calc.js';
 import { pannable } from './pan.js';
 import { listFiles, getFile, getRevision, addRevision, renameFile, removeFile, duplicateFile, loadDraft, dropDraft, saveWork, loadUndoList, loadUndoSteps, loadWell, saveWell, encodePNG, lasting } from './files.js';
 import { TOOL_ICONS, SHAPE_ICONS, BADGE } from './icons.js';
@@ -45,6 +46,7 @@ if (!Array.isArray(state.swatches) || state.swatches.length !== 32) state.swatch
 if (!Array.isArray(state.stack) || !state.stack.length) { state.stack = [{ ...state.colour }]; state.si = 0; }
 state.si = clamp(state.si | 0, 0, state.stack.length - 1);
 delete state.prev; // from v1
+if (state.tool === 'wash') state.tool = 'tint'; // its old name
 if (!VIZ.includes(state.viz)) state.viz = 'chart';
 
 // Settings are written shortly after the last change, or at once if the page is going away.
@@ -180,6 +182,7 @@ let previewedAt = 0;
 function applyView() {
   if (view.s !== previewedAt) { previewedAt = view.s; queuePreview(); } // the preview shows the brush at the size it has on screen
   stage.style.transform = `translate(${view.tx}px,${view.ty}px) scale(${view.s})`;
+  if (resizing) updateHandles();
   stage.classList.toggle('pixelated', view.s * DPR >= 2);
   refreshInfo();
 }
@@ -239,9 +242,15 @@ function picture() {
   return Promise.all(blobs).then((b) => ({ active, layers: layers.map((l, i) => ({ ...l, blob: b[i] })) }));
 }
 // Paint a picture's visible layers onto g, at w × h.
-function drawPicture(g, { layers }, w, h) {
-  for (const l of layers) if (l.visible) { g.globalAlpha = l.opacity; g.drawImage(l.image, 0, 0, w, h); }
-  g.globalAlpha = 1;
+// (k: its size on g, as a part of the picture's size W × H)
+function drawPicture(g, { layers }, W, H, k) {
+  for (const l of layers) {
+    if (!l.visible) continue;
+    const r = l.rect || { x: 0, y: 0, w: W, h: H };
+    g.globalAlpha = l.opacity; g.globalCompositeOperation = !l.blend || l.blend === 'normal' ? 'source-over' : l.blend;
+    g.drawImage(l.image, r.x * k, r.y * k, r.w * k, r.h * k);
+  }
+  g.globalAlpha = 1; g.globalCompositeOperation = 'source-over';
 }
 // Decoded revisions, most recent last; a few are plenty to make scrubbing back and forth smooth.
 const decoded = new Map();
@@ -313,7 +322,7 @@ async function syncStore() {
 // Each layer restores from the layer of the same id in the revision; any other, to bare paper.
 // (Copied: decoded revisions don't last.)
 function storeFrom(pic) {
-  doc.stores = new Map((pic?.layers || []).map((l) => { const c = document.createElement('canvas'); c.width = doc.w; c.height = doc.h; c.getContext('2d').drawImage(l.image, 0, 0); return [l.id, c]; }));
+  doc.stores = new Map((pic?.layers || []).map((l) => { const c = document.createElement('canvas'); c.width = doc.w; c.height = doc.h; const g = c.getContext('2d'), r = l.rect || { x: 0, y: 0, w: doc.w, h: doc.h }; g.imageSmoothingQuality = 'high'; g.drawImage(l.image, r.x, r.y, r.w, r.h); return [l.id, c]; }));
 }
 // (fine while a save is being written: that has its own copy of the picture)
 const canStep = () => !session && !active && working !== 'open';
@@ -686,6 +695,7 @@ let penSeen = false;     // once a pencil is used, fingers navigate instead of p
 
 function abortActive() {
   if (!active) return;
+  if (active.kind === 'move') doc.move(active.i, active.r0);
   if (active.kind === 'stroke') doc.cancelStroke();
   if (active.kind === 'shape') doc.octx.clearRect(0, 0, doc.w, doc.h);
   active = null;
@@ -754,6 +764,11 @@ viewport.addEventListener('pointerdown', (e) => {
 
 // Start whatever a finger, pencil or mouse does on the picture just now.
 function begin(p, id) {
+  if (resizing) {
+    const r = doc.rectOf(doc.layer), inside = p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+    active = inside && idle() ? { kind: 'move', id, p0: p, r0: { ...r }, from: doc.describe(), i: doc.active } : { kind: 'blocked', id };
+    return;
+  }
   if (!palette.open && !doc.layer.visible) { flash('This layer is hidden. Show it to paint on it.'); active = { kind: 'blocked', id }; return; }
   if (palette.open) {
     // with the palette up, touching the picture picks its colour (as on the Paintbox)
@@ -803,6 +818,9 @@ viewport.addEventListener('pointermove', (e) => {
   } else if (active.kind === 'pick') {
     const p = toDoc(e);
     setColour(doc.pick(p.x, p.y, 1));
+  } else if (active.kind === 'move') {
+    const p = toDoc(e), { r0, p0 } = active;
+    doc.move(active.i, { ...r0, x: r0.x + p.x - p0.x, y: r0.y + p.y - p0.y });
   }
 });
 
@@ -827,6 +845,7 @@ function pointerEnd(e) {
   if (active.kind === 'stroke') doc.endStroke();
   else if (active.kind === 'shape') commitShape(active.a, active.b || active.a);
   else if (active.kind === 'pick') commitColour();
+  else if (active.kind === 'move') { const r = rounded(doc.rectOf(doc.layers[active.i])); if (r.x !== Math.round(active.r0.x) || r.y !== Math.round(active.r0.y)) doc.move(active.i, r, active.from); else doc.move(active.i, active.r0); }
   active = null;
 }
 viewport.addEventListener('pointerup', pointerEnd);
@@ -855,7 +874,7 @@ function moveRing(e) {
 // ---------------------------------------------------------------- the menu panel
 
 const CATS = [['picture', 'Picture'], ['paint', 'Paint'], ['shapes', 'Shapes'], ['colour', 'Colour']];
-const TOOLS = ['paint', 'airbrush', 'chalk', 'pencil', 'wash', 'smudge', 'restore', 'eraser'];
+const TOOLS = ['paint', 'airbrush', 'chalk', 'pencil', 'tint', 'smudge', 'restore', 'eraser'];
 
 // Green value fields: drag sideways to scrub, tap the ends to step.
 const pct = (v) => Math.round(v) + '%';
@@ -978,8 +997,9 @@ const DETAIL = {
   picture: () => {
     if (state.layersOn && !listing) return `<div class="layers"><div class="lyr-list scrolls"></div><div class="lyr-side">
       <input class="lname" type="text" aria-label="Layer name" maxlength="40" autocomplete="off" autocapitalize="sentences" spellcheck="false" enterkeyhint="done">
-      ${val('layeropacity')}
-      <div class="lyr-do">${[['add', 'new'], ['copy', 'copy'], ['drop', 'delete'], ['up', 'up ▲'], ['down', 'down ▼'], ['merge', 'merge ▼']].map(([a, l]) => cmd(l, `data-layers="${a}"`)).join('')}</div></div></div>`;
+      ${val('layeropacity')}${cmd('<span class="step">‹</span><span class="lab">blend</span><b data-blendname></b><span class="step">›</span>', 'data-layers="blend"', 'special sys span2 blend')}
+      ${[['add', 'new'], ['copy', 'copy'], ['drop', 'delete'], ['image', 'import'], ['up', 'up ▲'], ['down', 'down ▼'], ['merge', 'merge ▼'], ['resize', 'resize']].map(([a, l]) => cmd(l, `data-layers="${a}"`)).join('')}</div>
+      ${resizing ? `<div class="lyr-rect">${['x', 'y', 'w', 'h'].map((k) => `<label><span>${k}</span><input data-rect="${k}" type="text" autocomplete="off" spellcheck="false" enterkeyhint="done" aria-label="${{ x: 'Left', y: 'Top', w: 'Width', h: 'Height' }[k]}, in picture pixels"></label>`).join('')}</div>` : ''}</div>`;
     const rows = (o) => Object.entries(o).map(([k, l]) => `<dt>${l}</dt><dd data-info="${k}"></dd>`).join('');
     const pane = !inPictures() || chosen, files = inPictures();
     return (listing ? '<div class="files scrolls"></div>' : '') + (pane ? `
@@ -1006,9 +1026,11 @@ function renderPanel() {
   if ($('#cmds .well')) showWell();
   if ($('#cmds .drift')) showDrift();
   preview = null;
+  layersShown = ''; // the list is new and empty
+  if (resizing && !$('#detail .lyr-list')) resizing = false; // only while the layers show
   refresh();
   if (listing && state.category === 'picture') renderFiles();
-  layersShown = '';
+  updateHandles();
   mid.edges();
 }
 
@@ -1030,7 +1052,7 @@ async function drawThumb() {
   const g = c.getContext('2d');
   g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
   g.imageSmoothingQuality = 'high';
-  if (pic) drawPicture(g, pic, c.width, c.height); else if (!f) doc.composite(true, g, c.width, c.height);
+  if (pic) drawPicture(g, pic, f.w, f.h, c.width / f.w); else if (!f) doc.composite(true, g, c.width, c.height);
 }
 
 let preview = null, previewQueued = false;
@@ -1282,6 +1304,7 @@ function refresh() {
   $$('#panel [data-act="pictures"]').forEach((b) => b.classList.toggle('on', listing === 'pictures'));
   $$('#panel [data-act="layers"]').forEach((b) => b.classList.toggle('on', !!state.layersOn));
   showLayers();
+  if (resizing) updateHandles();
   $$('#panel [data-tool]').forEach((b) => b.classList.toggle('on', b.dataset.tool === state.tool));
   $$('#panel [data-shape]').forEach((b) => b.classList.toggle('on', b.dataset.shape === state.shape));
   $$('#panel [data-fill]').forEach((b) => {
@@ -1321,7 +1344,7 @@ function refresh() {
   const cap = $('#detail .preview .caption');
   if (cap) cap.textContent = (state.category === 'shapes' && state.shape !== 'freehand'
     ? `${state.shape} · ${!filled() ? state.tool : state.tool === 'eraser' ? 'cleared' : 'filled'}` : `${state.tool} · ${Math.round(state.size)}`) +
-    (state.mixMode === 'pigment' && !['wash', 'restore', 'eraser'].includes(state.tool) ? ' · pigment' : '');
+    (state.mixMode === 'pigment' && !['tint', 'restore', 'eraser'].includes(state.tool) ? ' · pigment' : '');
   $('#undo').classList.toggle('disabled', !doc.undoStack.length);
   $('#redo').classList.toggle('disabled', !doc.redoStack.length);
   $('#swatch').style.background = toCss(state.colour);
@@ -1446,7 +1469,7 @@ $('#panel').addEventListener('click', (e) => {
   if (!t || t.classList.contains('disabled')) return;
   const d = t.dataset;
   if (d.file) { inPictures() ? pickFile(d.file) : openFile(d.file); return; }
-  if (d.layers) { layerAct(d.layers); return; }
+  if (d.layers) { const r = t.getBoundingClientRect(); layerAct(d.layers, e.clientX < r.left + r.width / 3 ? -1 : 1); return; } // the left end of the blend button goes back
   if (d.eye) { if (idle()) doc.show(+d.eye, !doc.layers[+d.eye].visible); return; }
   if (d.layer) { if (idle()) doc.choose(+d.layer); return; }
   if (d.cat) { state.category = d.cat; save(); $('#mid').scrollLeft = 0; renderPanel(); return; }
@@ -1740,6 +1763,78 @@ $('#mid').addEventListener('wheel', (e) => {
 
 // ----- layers, in the Picture tab -----
 let fading = null; // the layers as they were when an opacity drag began
+const BLEND_NAMES = { 'color-dodge': 'dodge', 'color-burn': 'burn', 'hard-light': 'hard light', 'soft-light': 'soft light', color: 'colour' };
+
+// ----- resizing a layer: handles on the picture, and its numbers in a panel of their own -----
+let resizing = false;
+const rounded = (r) => ({ x: Math.round(r.x), y: Math.round(r.y), w: Math.max(1, Math.round(r.w)), h: Math.max(1, Math.round(r.h)) });
+function showRect() {
+  const r = rounded(doc.rectOf(doc.layer));
+  for (const k of ['x', 'y', 'w', 'h']) { const f = $(`#detail [data-rect="${k}"]`); if (f && f !== document.activeElement) f.value = r[k]; }
+}
+// what a handle does to the rectangle, moved by (dx, dy) picture pixels. Corners keep its shape.
+const HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+function dragged(r, h, dx, dy) {
+  const sx = h.includes('e') ? 1 : h.includes('w') ? -1 : 0, sy = h.includes('s') ? 1 : h.includes('n') ? -1 : 0;
+  let w = r.w + sx * dx, hh = r.h + sy * dy;
+  if (sx && sy) { const k = Math.max(1 / Math.min(r.w, r.h), Math.abs(w / r.w - 1) > Math.abs(hh / r.h - 1) ? w / r.w : hh / r.h); w = r.w * k; hh = r.h * k; }
+  w = Math.max(1, w); hh = Math.max(1, hh);
+  return { x: sx < 0 ? r.x + r.w - w : r.x, y: sy < 0 ? r.y + r.h - hh : r.y, w, h: hh };
+}
+const handles = document.createElement('div');
+handles.id = 'handles'; handles.hidden = true;
+handles.innerHTML = `<div class="hbox"></div>${HANDLES.map((h) => `<i data-h="${h}"></i>`).join('')}<div class="htip"></div>`;
+viewport.append(handles);
+function updateHandles() {
+  document.body.classList.toggle('resizing', resizing);
+  handles.hidden = !resizing;
+  if (!resizing) return;
+  const r = doc.rectOf(doc.layer), x = view.tx + r.x * view.s, y = view.ty + r.y * view.s, w = r.w * view.s, h = r.h * view.s;
+  Object.assign($('.hbox', handles).style, { left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px' });
+  for (const i of $$('i', handles)) {
+    const k = i.dataset.h, hx = k.includes('w') ? 0 : k.includes('e') ? 1 : 0.5, hy = k.includes('n') ? 0 : k.includes('s') ? 1 : 0.5;
+    i.style.transform = `translate(${x + w * hx}px, ${y + h * hy}px)`;
+  }
+  const n = rounded(r), tip = $('.htip', handles);
+  tip.textContent = `x ${n.x}  y ${n.y}  w ${n.w}  h ${n.h}`;
+  // Out of the way of the layer: below, above, right or left of it, whichever fits first; failing
+  // those, the corner of the window it covers least.
+  const V = { w: viewport.clientWidth, h: viewport.clientHeight }, T = { w: tip.offsetWidth, h: tip.offsetHeight }, gap = 16, m = 6;
+  const fit = (a, lo, hi) => Math.min(hi, Math.max(lo, a)), box = { x: x - gap, y: y - gap, w: w + gap * 2, h: h + gap * 2 };
+  const over = (p) => Math.max(0, Math.min(p.x + T.w, box.x + box.w) - Math.max(p.x, box.x)) * Math.max(0, Math.min(p.y + T.h, box.y + box.h) - Math.max(p.y, box.y));
+  const cx = fit(x + w / 2 - T.w / 2, m, V.w - T.w - m), cy = fit(y + h / 2 - T.h / 2, m, V.h - T.h - m);
+  const tries = [{ x: cx, y: y + h + gap }, { x: cx, y: y - gap - T.h }, { x: x + w + gap, y: cy }, { x: x - gap - T.w, y: cy }];
+  let at = tries.find((p) => p.x >= m && p.y >= m && p.x + T.w <= V.w - m && p.y + T.h <= V.h - m && !over(p));
+  at ||= [{ x: m, y: m }, { x: V.w - T.w - m, y: m }, { x: m, y: V.h - T.h - m }, { x: V.w - T.w - m, y: V.h - T.h - m }].sort((a, b) => over(a) - over(b))[0];
+  tip.style.transform = `translate(${Math.round(at.x)}px, ${Math.round(at.y)}px)`;
+}
+// a handle, dragged with one finger, a pencil or the mouse: one step
+handles.addEventListener('pointerdown', (e) => {
+  const h = e.target.closest('[data-h]')?.dataset.h;
+  if (!h || !idle()) return;
+  e.stopPropagation(); e.preventDefault();
+  const el = e.target, from = doc.describe(), r0 = { ...doc.rectOf(doc.layer) }, p0 = toDoc(e), i = doc.active;
+  el.setPointerCapture(e.pointerId);
+  const move = (ev) => { const p = toDoc(ev); doc.move(i, dragged(r0, h, p.x - p0.x, p.y - p0.y)); };
+  const up = (ev) => {
+    el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', up);
+    if (ev.type === 'pointercancel') { doc.move(i, r0); return; }
+    const r = rounded(doc.rectOf(doc.layers[i]));
+    if (r.x !== r0.x || r.y !== r0.y || r.w !== r0.w || r.h !== r0.h) doc.move(i, r, from); else doc.move(i, r0);
+  };
+  el.addEventListener('pointermove', move); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+});
+// the numbers: Enter or tapping away sets them. Sums work too (see calc.js)
+$('#panel').addEventListener('change', (e) => {
+  const k = e.target.dataset?.rect;
+  if (!k || !idle()) return;
+  const r = rounded(doc.rectOf(doc.layer)), v = calc(e.target.value, r[k]);
+  if (v === null) flash(`Couldn't work out “${e.target.value.trim()}”`);
+  else if ((k === 'w' || k === 'h') && v < 1) flash('It has to be at least 1 px');
+  else if (Math.round(v) !== r[k]) { doc.move(doc.active, { ...r, [k]: Math.round(v) }, doc.describe()); return; }
+  showRect();
+});
+$('#panel').addEventListener('keydown', (e) => { if (e.target.dataset?.rect && e.key === 'Enter') e.target.blur(); });
 let layersShown = '', thumbsAt = -1, thumbsRaf = 0;
 const EYE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3.2" fill="currentColor"/></svg>';
 function showLayers() {
@@ -1759,9 +1854,13 @@ function showLayers() {
     }).reverse()); // the top layer at the top
     const f = $('#detail .lname');
     if (f && f !== document.activeElement) f.value = doc.layer.name;
-    const off = { add: full, copy: full, drop: n < 2, up: i === n - 1, down: i === 0, merge: i === 0 };
-    $$('#detail [data-layers]').forEach((b) => b.classList.toggle('disabled', busy || off[b.dataset.layers]));
+    $$('#detail [data-layers="resize"]').forEach((b) => b.classList.toggle('on', resizing));
+    const bn = $('#detail [data-blendname]');
+    if (bn) bn.textContent = BLEND_NAMES[doc.layer.blend] || doc.layer.blend;
+    const off = { add: full, copy: full, image: full, drop: n < 2, up: i === n - 1, down: i === 0, merge: i === 0 };
+    $$('#detail [data-layers]').forEach((b) => b.classList.toggle('disabled', !!(busy || off[b.dataset.layers])));
   }
+  if (resizing) showRect();
   if (thumbsAt === doc.seq) return;
   thumbsAt = doc.seq;
   cancelAnimationFrame(thumbsRaf);
@@ -1771,15 +1870,30 @@ function showLayers() {
       const c = $('canvas', b), l = doc.layers[+b.dataset.layer];
       if (!l) return;
       c.width = w * DPR; c.height = h * DPR; c.style.width = w + 'px'; c.style.height = h + 'px';
-      const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(l.canvas, 0, 0, c.width, c.height);
+      const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; doc.place(g, l, c.width / doc.w);
     });
   });
 }
-function layerAct(a) {
+function layerAct(a, dir = 1) {
   if (!idle()) return;
-  if ((a === 'add' || a === 'copy') && doc.layers.length >= doc.mostLayers) { flash(`${doc.mostLayers} layers is the most a picture this size can have`); return; }
-  ({ add: () => doc.newLayer(), copy: () => doc.duplicateLayer(), drop: () => doc.deleteLayer(), up: () => doc.moveLayer(1), down: () => doc.moveLayer(-1), merge: () => doc.mergeDown() })[a]();
+  if (['add', 'copy', 'image'].includes(a) && doc.layers.length >= doc.mostLayers) { flash(`${doc.mostLayers} layers is the most a picture this size can have`); return; }
+  if (a === 'resize') { resizing = !resizing; renderPanel(); if (resizing) mid.reveal($('#detail .lyr-rect')); return; }
+  if (a === 'blend') { const i = BLENDS.indexOf(doc.layer.blend); doc.blendWith(doc.active, BLENDS[(i + (dir < 0 ? BLENDS.length - 1 : 1)) % BLENDS.length]); return; }
+  ({ image: () => layerInput.click(), add: () => doc.newLayer(), copy: () => doc.duplicateLayer(), drop: () => doc.deleteLayer(), up: () => doc.moveLayer(1), down: () => doc.moveLayer(-1), merge: () => doc.mergeDown() })[a]();
 }
+// An image as a new layer above the chosen one: as big as fits, in the middle. The restore
+// brush brings it back as it came in.
+const layerInput = $('#layerfile');
+layerInput.addEventListener('change', async () => {
+  const f = layerInput.files[0]; layerInput.value = '';
+  if (!f || !idle() || doc.layers.length >= doc.mostLayers) return;
+  let img;
+  try { img = await createImageBitmap(f); } catch { flash("That image couldn't be read"); return; }
+  const l = doc.imageLayer(img, f.name.replace(/\.[^.]+$/, '').slice(0, 40) || 'Image'), smaller = img.width > doc.w || img.height > doc.h;
+  img.close();
+  doc.stores.set(l.id, doc.copyOf(l));
+  if (smaller) flash('Shown smaller, to fit. Its full size is kept: resize it to see more.');
+});
 // the layer's name: Enter or tapping away renames it, Escape doesn't
 $('#panel').addEventListener('focusin', (e) => {
   const f = e.target;

@@ -8,7 +8,7 @@
 //   prev / next           → step back and forward through the colours you've used
 //
 // The mixing brush is the picture's brush, with the same size, softness and digital / pigment
-// mixing. Wash and restore have nothing to work on here, so they paint instead.
+// mixing. Tint and restore have nothing to work on here, so they paint instead.
 
 import { Surface } from './brush.js';
 import { pannable } from './pan.js';

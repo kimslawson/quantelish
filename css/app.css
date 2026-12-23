@@ -266,10 +266,22 @@ body[data-tab="picture"] #detail { gap: 14px; }
 .lyr .pick canvas { flex: none; border: 1px solid #aaa; background: repeating-conic-gradient(#ddd 0 25%, #fff 0 50%) 0 0 / 8px 8px; }
 .lyr .pick span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lyr.on .pick { background: #cddaff; border-color: var(--navy); color: var(--navy); font-weight: 700; }
-.lyr-side { flex: none; width: 236px; display: grid; grid-template-rows: repeat(4, var(--row)); gap: var(--gap); }
-.lyr-side .cell.val { height: var(--row); }
-.lyr-do { grid-row: span 2; display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--gap); }
-.lyr-do .cell { height: var(--row); padding: 0 4px; font-size: 14px; }
+.lyr-side { flex: none; display: grid; grid-template-columns: repeat(4, 112px); grid-template-rows: repeat(4, var(--row)); gap: var(--gap); }
+.lyr-side .lname { grid-column: span 4; }
+.lyr-side .cell { height: var(--row); white-space: nowrap; }
+.lyr-side .blend { justify-content: space-between; padding: 0 4px; } .lyr-side .blend .step { width: 16px; opacity: .45; font-weight: 700; } .lyr-side .blend b { flex: 1; text-align: right; margin-right: 4px; }
+/* resizing: the numbers, and handles on the picture */
+.lyr-rect { flex: none; width: 112px; display: grid; grid-template-rows: repeat(4, var(--row)); gap: var(--gap); padding-left: 12px; border-left: 4px solid var(--rule); }
+.lyr-rect label { display: flex; align-items: center; gap: 6px; }
+.lyr-rect span { width: 12px; font-weight: 650; color: #333; }
+.lyr-rect input { width: 0; flex: 1; height: var(--row); padding: 0 6px; font: inherit; font-size: 15px; font-variant-numeric: tabular-nums; text-align: right; border: 1px solid #9a9a9a; border-radius: 4px; background: #fff; color: var(--ink); -webkit-user-select: text; user-select: text; }
+.lyr-rect input:focus { outline: 2px solid var(--sp-edge); outline-offset: 0; border-color: var(--navy); }
+#handles { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
+#handles .hbox { position: absolute; outline: 1.5px solid #fff; box-shadow: 0 0 0 1.5px rgba(0,0,0,.55), inset 0 0 0 1px rgba(0,0,0,.55); }
+#handles i { position: absolute; left: 0; top: 0; width: 36px; height: 36px; margin: -18px 0 0 -18px; pointer-events: auto; touch-action: none; cursor: grab; }
+#handles i::after { content: ""; position: absolute; left: 11px; top: 11px; width: 14px; height: 14px; border-radius: 3px; background: #fff; box-shadow: 0 0 0 1.5px rgba(0,0,0,.6); }
+#handles .htip { position: absolute; left: 0; top: 0; padding: 5px 9px; border-radius: 6px; background: rgba(30,30,30,.86); color: #fff; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: pre; }
+body.resizing #ring { display: none; }
 .lname {
   width: 100%; height: var(--row); padding: 0 9px; font: inherit; font-size: 15px; font-weight: 600;
   border: 1px solid #9a9a9a; border-radius: 4px; background: #fff; color: var(--ink); -webkit-user-select: text; user-select: text;

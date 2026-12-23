@@ -12,10 +12,17 @@ Run locally: `python3 -m http.server 8765`, then open http://localhost:8765
 ## Conventions borrowed from the Paintbox
 - **Red** block = active choice · **green** = value (drag sideways to scrub, tap ‹ › to step) · **blue** = special / opens something
 - With the palette up, touching the picture picks its colour
-- Palette: tap a swatch to take it, hold to store; paint in the mix area, tap it to pick. The mixing brush is the picture's brush, eraser included (wash and restore paint instead)
+- Palette: tap a swatch to take it, hold to store; paint in the mix area, tap it to pick. The mixing brush is the picture's brush, eraser included (tint and restore paint instead)
 - Files are a straight list of revisions: `save` appends one, whichever revision you changed. Drag `Rev x of y` to scrub through them on the artboard; a scrub is one undo step, so unsaved changes can be got back
 - `layers` (Picture tab) shows the picture's layers in place of its details: tap one to paint on it, the eye to hide or
-  show it; name it, set its opacity, and add, copy, delete, move up or down, or merge it into the one below. Every change
+  show it; name it, set its opacity and blend mode (multiply, screen, overlay and the rest; tap the left of the button to
+  go back), and add, copy, delete, move up or down, or merge it into the one below. `import` adds an image as a new layer,
+  shown as big as fits.
+- `resize` puts handles on the chosen layer: drag inside it to move it, a corner to resize it keeping its shape, a side to
+  stretch it. Its position and size show beside it, and in a panel where they can be typed,
+  sums and all: `800/2`, `(120+40)*1.5`, `300px - 12`, or `*2` to double what's there. Resizing loses nothing: a layer
+  keeps its pixels at their own size however often it's resized. The first stroke painted on a resized layer fixes it at
+  that size (undoing the stroke undoes that too) Every change
   to the layers can be undone. Brushes, smudge and pigment work on the chosen layer; picking a colour from the picture
   takes it as seen. A hidden layer can't be painted on. How many layers there can be depends on the picture's size: 7 at
   an iPad's screen size, 2 for a 12-megapixel photo
@@ -50,6 +57,7 @@ Keys: `1`–`8` tools · `[` `]` size · `P`/`Tab` palette · `X` / `⇧X` previ
 - `js/colour.js` — colour maths (HSB, HWB, CMYK, OKLCH)
 - `js/picker.js` — the coloured sliders and 2D colour areas
 - `js/cube.js` — the colour cube, peeled and cut
+- `js/calc.js` — sums typed into number fields
 - `js/drift.js` — the endless sheet of random colours
 - `js/used.js` — finding the colours a picture uses
 - `js/pigment.js` — the pigment-mixing model
