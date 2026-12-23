@@ -32,6 +32,7 @@ const DEFAULTS = {
   viz: 'chart',              // how space shows RGB and CMYK: chart, or one of CUBES
   mixMode: 'digital',        // digital | pigment
   menuAt: 'top',
+  layersOn: false,           // the Picture tab shows the layers in place of the picture's details
   fileId: null,              // the file to reopen next time
   swatches: null,
 };
@@ -228,29 +229,40 @@ const docName = () => file?.name || suggested || 'Untitled';
 const canSave = () => !working && !session && (doc.meta.dirty || (!!file && doc.meta.rev !== file.count));
 const idle = () => !working && !session && !active;
 
+// A picture as it's stored, { layers: [{ id, name, visible, opacity, blob }], active }, made
+// ready to show: each layer's `image` decoded.
+async function decode(pic) { return { ...pic, layers: await Promise.all(pic.layers.map(async (l) => ({ ...l, image: await createImageBitmap(l.blob) }))) }; }
+const shut = (pic) => pic.layers.forEach((l) => l.image.close());
+// and the picture on the artboard, ready to store: each layer's `blob` encoded, as it is right now
+function picture() {
+  const { layers, active } = doc.describe(), blobs = doc.layers.map((l) => encodePNG(l.canvas));
+  return Promise.all(blobs).then((b) => ({ active, layers: layers.map((l, i) => ({ ...l, blob: b[i] })) }));
+}
+// Paint a picture's visible layers onto g, at w × h.
+function drawPicture(g, { layers }, w, h) {
+  for (const l of layers) if (l.visible) { g.globalAlpha = l.opacity; g.drawImage(l.image, 0, 0, w, h); }
+  g.globalAlpha = 1;
+}
 // Decoded revisions, most recent last; a few are plenty to make scrubbing back and forth smooth.
 const decoded = new Map();
 async function revisionImage(n, id = file.id) {
   const key = `${id}/${n}`;
-  let img = decoded.get(key);
-  if (img) decoded.delete(key);
-  else img = await createImageBitmap(await getRevision(id, n));
-  decoded.set(key, img);
+  let pic = decoded.get(key);
+  if (pic) decoded.delete(key);
+  else pic = await decode(await getRevision(id, n));
+  decoded.set(key, pic);
   // and none at all once the scrubbing is over: each is as big as the picture
   clearTimeout(decoded.timer);
-  decoded.timer = setTimeout(() => { for (const i of decoded.values()) i.close(); decoded.clear(); }, 8000);
-  while (decoded.size > 6) { const [k, old] = decoded.entries().next().value; decoded.delete(k); old.close(); }
-  return img;
+  decoded.timer = setTimeout(() => { for (const p of decoded.values()) shut(p); decoded.clear(); }, 8000);
+  while (decoded.size > 6) { const [k, old] = decoded.entries().next().value; decoded.delete(k); shut(old); }
+  return pic;
 }
 
 // Scrubbing: show the wanted revision as fast as they load, skipping any that were passed over.
 // The whole trip is one step in the undo history, so unsaved changes can be got back.
 function goTo(n) {
   if (working || active) return;
-  if (!session) {
-    doc.snapshot();
-    session = { want: n, shown: doc.meta.dirty ? 0 : doc.meta.rev, running: false, ended: false };
-  }
+  if (!session) session = { want: n, shown: doc.meta.dirty ? 0 : doc.meta.rev, running: false, ended: false, held: doc.hold(), fresh: true };
   session.want = n; session.ended = false;
   refresh();
   runSession();
@@ -261,10 +273,10 @@ async function runSession() {
   s.running = true;
   while (s.shown !== s.want) {
     const n = s.want;
-    try { doc.show(await revisionImage(n)); s.shown = n; refresh(); }
+    try { doc.load(await revisionImage(n), s.fresh); s.fresh = false; s.shown = n; refresh(); } // the first leaves what was there for undo
     catch {
       flash(`Revision ${n} couldn't be loaded`);
-      doc.show(doc.before); session = null; refresh();
+      doc.restoreHeld(s.held); session = null; refresh();
       return;
     }
     // let the artboard repaint before fetching the next one
@@ -279,11 +291,11 @@ function endScrub() {
   if (!session.running) finishSession();
 }
 function finishSession() {
-  const { shown } = session, { rev, dirty } = doc.meta;
+  const { shown, held } = session, { rev, dirty } = doc.meta;
   session = null;
-  if (shown === rev && !dirty) { refresh(); return; }
-  storeRev = shown; doc.store = doc.copy();
-  doc.commit([0, 0, doc.w, doc.h], { rev: shown, dirty: false });
+  if (shown === rev && !dirty) { doc.restoreHeld(held); refresh(); return; }
+  storeRev = shown; storeFrom(decoded.get(`${file.id}/${shown}`));
+  doc.replaced(held, { rev: shown, dirty: false });
   if (dirty) flash('Unsaved changes set aside. Undo brings them back.');
 }
 
@@ -293,11 +305,15 @@ async function syncStore() {
   const n = doc.meta.rev;
   if (n === storeRev) return;
   storeRev = n;
-  if (!n) { doc.store = null; return; }
-  const f = file, img = await revisionImage(n).catch(() => null);
-  if (!img || file !== f || storeRev !== n) return;
-  doc.store = null;
-  doc.getStore().getContext('2d').drawImage(img, 0, 0);
+  if (!n) { doc.stores = new Map(); return; }
+  const f = file, pic = await revisionImage(n).catch(() => null);
+  if (!pic || file !== f || storeRev !== n) return;
+  storeFrom(pic);
+}
+// Each layer restores from the layer of the same id in the revision; any other, to bare paper.
+// (Copied: decoded revisions don't last.)
+function storeFrom(pic) {
+  doc.stores = new Map((pic?.layers || []).map((l) => { const c = document.createElement('canvas'); c.width = doc.w; c.height = doc.h; c.getContext('2d').drawImage(l.image, 0, 0); return [l.id, c]; }));
 }
 // (fine while a save is being written: that has its own copy of the picture)
 const canStep = () => !session && !active && working !== 'open';
@@ -334,10 +350,10 @@ function writeDraft() {
   clearTimeout(draftT); draftT = draftDue = 0;
   // everything as it is right now
   const id = file?.id, { rev, dirty } = doc.meta, { undo, redo } = stepsToKeep(), stamp = stepNumber(), w = doc.w, h = doc.h;
-  const about = { rev, name: docName(), w, h, stamp }, png = dirty && encodePNG(doc.base);
+  const about = { rev, name: docName(), w, h, stamp }, pic = dirty && picture();
   const numbers = (steps) => steps.map((s) => (s.n ??= stepNumber())), list = { id, stamp, rev, dirty, w, h, undo: numbers(undo), redo: numbers(redo) };
   drafts = drafts.then(async () => {
-    const draft = dirty ? { ...about, blob: await png } : null;
+    const draft = dirty ? { ...about, picture: await pic } : null;
     try {
       await saveWork(id, draft, list, [...undo, ...redo].filter((s) => !stepsKept.has(s.n)));
       stepsKept = new Set([...list.undo, ...list.redo]);
@@ -367,12 +383,12 @@ function forgetDraft() {
   drafts = drafts.then(() => { stepsKept = new Set(); return dropDraft(id); }).catch(() => {});
   return drafts;
 }
-async function showDraft(d) { const img = await createImageBitmap(d.blob); doc.show(img); img.close(); }
+async function showDraft(d) { const pic = await decode(d.picture); doc.load(pic); shut(pic); }
 // Put a draft without its history back on the artboard, as a change that undo can take away again.
 async function recoverDraft(d) {
-  const img = await createImageBitmap(d.blob);
-  doc.edit((g) => { g.clearRect(0, 0, doc.w, doc.h); g.drawImage(img, 0, 0); });
-  img.close();
+  const pic = await decode(d.picture), held = doc.hold();
+  doc.load(pic, true); shut(pic);
+  doc.replaced(held);
   flash(d.rev ? `Recovered unsaved changes. Undo goes back to revision ${d.rev}.` : 'Recovered your unsaved picture.');
 }
 async function recoverNew() {
@@ -406,13 +422,13 @@ async function saveRevision() {
     if (!name) return false;
   }
   working = true; refresh();
-  const copy = doc.copy(), seq = doc.seq;
+  const pic = picture(), stores = new Map(doc.layers.map((l) => [l.id, doc.copyOf(l)])), seq = doc.seq;
   try {
     await drafts; // a draft still being written mustn't land after the save
-    file = await addRevision({ id: file?.id, name, w: doc.w, h: doc.h }, await encodePNG(copy));
+    file = await addRevision({ id: file?.id, name, w: doc.w, h: doc.h }, await pic);
     // anything painted while it was saving is a change to the new revision
     doc.meta = { rev: file.count, dirty: doc.seq !== seq };
-    doc.store = copy; storeRev = file.count;
+    doc.stores = stores; storeRev = file.count;
     if (doc.meta.dirty) draftSoon(); else writeDraft(); // the history goes with the new revision now
     state.fileId = file.id; save();
     flash(`Saved revision ${file.count}${lasting ? '' : ' (until this page closes)'}`);
@@ -458,9 +474,9 @@ async function openFile(id, resume = false) {
     const draft = await loadDraft(id).catch(() => null);
     let list = await keptHistory(id, draft, rec.count);
     if (list && !draft && !resume && list.rev !== rec.count) list = null;
-    const rev = draft || list ? clamp((draft || list).rev, 1, rec.count) : rec.count, img = await revisionImage(rev);
+    const rev = draft || list ? clamp((draft || list).rev, 1, rec.count) : rec.count, pic = await revisionImage(rev);
     startPicture(rec.w, rec.h);
-    doc.show(img); doc.store = doc.copy(); storeRev = rev;
+    doc.load(pic); storeFrom(pic); storeRev = rev;
     doc.meta = { rev, dirty: false };
     state.fileId = id; save(); listing = '';
     if (list) {
@@ -483,6 +499,7 @@ const inPictures = () => listing === 'pictures' && state.category === 'picture';
 
 function showList(which) {
   listing = listing === which ? '' : which;
+  if (listing) state.layersOn = false;
   chosen = which === 'pictures' ? file : null;
   renderPanel();
   // show the list with its pane if there's room for both, or else the list
@@ -555,7 +572,7 @@ async function deleteChosen() {
   if (!ok) return;
   if (open) clearTimeout(draftT);
   try { await drafts; await removeFile(id); } catch { flash("Couldn't delete it"); return; }
-  for (const [k, img] of decoded) if (k.startsWith(id + '/')) { decoded.delete(k); img.close(); }
+  for (const [k, pic] of decoded) if (k.startsWith(id + '/')) { decoded.delete(k); shut(pic); }
   if (open) {
     file = null; suggested = ''; state.fileId = null; save();
     startPicture(...pageSize());
@@ -737,6 +754,7 @@ viewport.addEventListener('pointerdown', (e) => {
 
 // Start whatever a finger, pencil or mouse does on the picture just now.
 function begin(p, id) {
+  if (!palette.open && !doc.layer.visible) { flash('This layer is hidden. Show it to paint on it.'); active = { kind: 'blocked', id }; return; }
   if (palette.open) {
     // with the palette up, touching the picture picks its colour (as on the Paintbox)
     active = { kind: 'pick', id };
@@ -860,14 +878,19 @@ const VALS = {
     reset: () => fit(),
   },
   revision: {
-    label: 'Revision', min: 1, get max() { return file?.count || 1; },
+    label: 'Rev', min: 1, get max() { return file?.count || 1; },
     get: () => session?.want ?? doc.meta.rev,
     set: (v) => goTo(Math.round(v)),
     done: () => endScrub(),
-    fmt: (v) => (file ? `${v} of ${file.count}` : 'none saved'),
+    fmt: (v) => (file ? `${v} of ${file.count}` : 'none'),
     // a full sweep of the slider covers every revision, however many there are
     scrub: (v, dx) => v + dx * Math.max(1 / 24, (file.count - 1) / 180),
     fill: (v) => (!file ? 0 : file.count > 1 ? (v - 1) / (file.count - 1) : 1),
+  },
+  layeropacity: {
+    label: 'opacity', min: 0, max: 100, get: () => doc.layer.opacity * 100, fmt: (v) => Math.round(v) + '%', scrub: (v, dx) => v + dx * 0.4,
+    set: (v) => { fading ||= doc.describe(); doc.fade(doc.active, v / 100); },
+    done: () => { if (fading && fading.layers[doc.active]?.opacity !== doc.layer.opacity) doc.fade(doc.active, doc.layer.opacity, fading); fading = null; },
   },
   size: { label: 'size', min: 1, max: 500, get: () => state.size, set: (v) => set({ size: v }), fmt: (v) => Math.round(v), scrub: (v, dx) => v * Math.pow(1.012, dx), fill: (v) => Math.log(v) / Math.log(500) },
   opacity: { label: 'opacity', min: 1, max: 100, get: () => state.opacity, set: (v) => set({ opacity: v }), fmt: (v) => Math.round(v) + '%', scrub: (v, dx) => v + dx * 0.4 },
@@ -931,7 +954,7 @@ const COMMANDS = {
     cmd('new', 'data-act="new"') + cmd('import', 'data-act="import"') +
     cmd('open', 'data-act="open"') + cmd('export', 'data-act="export"') +
     cmd('save', 'data-act="save"') + cmd('pictures', 'data-act="pictures"') +
-    val('revision'),
+    val('revision', 'rev') + cmd('layers', 'data-act="layers"'),
 };
 
 // An extra column between the tabs and the commands, for tabs that need one.
@@ -953,6 +976,10 @@ const DETAIL = {
       <div class="chip-cur"><span class="hexv"></span><span class="pos"></span></div>
       <button type="button" class="chip-step" data-act="fwd"><span>next ›</span></button></div>`,
   picture: () => {
+    if (state.layersOn && !listing) return `<div class="layers"><div class="lyr-list scrolls"></div><div class="lyr-side">
+      <input class="lname" type="text" aria-label="Layer name" maxlength="40" autocomplete="off" autocapitalize="sentences" spellcheck="false" enterkeyhint="done">
+      ${val('layeropacity')}
+      <div class="lyr-do">${[['add', 'new'], ['copy', 'copy'], ['drop', 'delete'], ['up', 'up ▲'], ['down', 'down ▼'], ['merge', 'merge ▼']].map(([a, l]) => cmd(l, `data-layers="${a}"`)).join('')}</div></div></div>`;
     const rows = (o) => Object.entries(o).map(([k, l]) => `<dt>${l}</dt><dd data-info="${k}"></dd>`).join('');
     const pane = !inPictures() || chosen, files = inPictures();
     return (listing ? '<div class="files scrolls"></div>' : '') + (pane ? `
@@ -981,6 +1008,7 @@ function renderPanel() {
   preview = null;
   refresh();
   if (listing && state.category === 'picture') renderFiles();
+  layersShown = '';
   mid.edges();
 }
 
@@ -997,12 +1025,12 @@ async function drawThumb() {
   // size it before the picture loads, so nothing beside it jumps
   c.width = w * DPR; c.height = h * DPR; c.style.width = w + 'px'; c.style.height = h + 'px';
   mid.edges(); // the pane's width has changed, so how much is hidden may have too
-  const img = f ? await revisionImage(f.count, f.id).catch(() => null) : doc.base;
+  const pic = f ? await revisionImage(f.count, f.id).catch(() => null) : null;
   if (c.dataset.key !== key) return;
   const g = c.getContext('2d');
   g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
   g.imageSmoothingQuality = 'high';
-  if (img) g.drawImage(img, 0, 0, c.width, c.height);
+  if (pic) drawPicture(g, pic, c.width, c.height); else if (!f) doc.composite(true, g, c.width, c.height);
 }
 
 let preview = null, previewQueued = false;
@@ -1074,7 +1102,7 @@ const isColour = (key) => RGB.keys.includes(key) || SYSTEMS[state.system].keys.i
 function countUsed() {
   clearTimeout(usage.timer);
   if (usage.seq === doc.seq) return;
-  Object.assign(usage, { seq: doc.seq, colours: coloursIn(doc.base), version: usage.version + 1 });
+  Object.assign(usage, { seq: doc.seq, colours: coloursIn(doc.layers.length > 1 ? doc.composite(true) : doc.base), version: usage.version + 1 });
   usage.values.clear();
   if (!usage.colours.length) flash('Nothing is painted yet, so there are no colours to offer');
 }
@@ -1202,6 +1230,7 @@ function showVal(el) {
     return;
   }
   $('.num', el).textContent = v.fmt(x);
+  if (el.matches('.rev')) el.classList.toggle('long', $('.num', el).textContent.length > 8);
   if (isColour(el.dataset.val)) el.style.background = usage.on ? slotBand(usedSlots(el.dataset.val), (_, p) => (p <= x / v.max ? '#93cf8a' : '#a8dba0')) : '';
   // a notch lights up over the last few pixels before the value reaches it
   if (v.notch) el.style.setProperty('--near', Math.max(0, 1 - (Math.abs(v.fill(x) - v.notch) * el.offsetWidth) / 14).toFixed(3));
@@ -1251,6 +1280,8 @@ function refresh() {
   $$('#panel [data-act="save"]').forEach((b) => b.classList.toggle('disabled', !canSave()));
   $$('#panel [data-act="open"]').forEach((b) => b.classList.toggle('on', listing === 'open'));
   $$('#panel [data-act="pictures"]').forEach((b) => b.classList.toggle('on', listing === 'pictures'));
+  $$('#panel [data-act="layers"]').forEach((b) => b.classList.toggle('on', !!state.layersOn));
+  showLayers();
   $$('#panel [data-tool]').forEach((b) => b.classList.toggle('on', b.dataset.tool === state.tool));
   $$('#panel [data-shape]').forEach((b) => b.classList.toggle('on', b.dataset.shape === state.shape));
   $$('#panel [data-fill]').forEach((b) => {
@@ -1415,6 +1446,9 @@ $('#panel').addEventListener('click', (e) => {
   if (!t || t.classList.contains('disabled')) return;
   const d = t.dataset;
   if (d.file) { inPictures() ? pickFile(d.file) : openFile(d.file); return; }
+  if (d.layers) { layerAct(d.layers); return; }
+  if (d.eye) { if (idle()) doc.show(+d.eye, !doc.layers[+d.eye].visible); return; }
+  if (d.layer) { if (idle()) doc.choose(+d.layer); return; }
   if (d.cat) { state.category = d.cat; save(); $('#mid').scrollLeft = 0; renderPanel(); return; }
   if (d.tool) { set({ tool: d.tool }); return; }
   if (d.shape) { set({ shape: d.shape }); return; }
@@ -1704,6 +1738,63 @@ $('#mid').addEventListener('wheel', (e) => {
   drawDrift();
 }, { passive: false, capture: true });
 
+// ----- layers, in the Picture tab -----
+let fading = null; // the layers as they were when an opacity drag began
+let layersShown = '', thumbsAt = -1, thumbsRaf = 0;
+const EYE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3.2" fill="currentColor"/></svg>';
+function showLayers() {
+  const list = $('#detail .lyr-list');
+  if (!list) return;
+  const busy = !idle(), n = doc.layers.length, i = doc.active, full = n >= doc.mostLayers;
+  // the list is rebuilt only when what's in it changes; the pictures in it, as painting goes on
+  const key = JSON.stringify([doc.describe(), busy]);
+  if (key !== layersShown) {
+    layersShown = key; thumbsAt = -1;
+    list.replaceChildren(...doc.layers.map((l, k) => {
+      const row = document.createElement('div');
+      row.className = 'lyr' + (k === i ? ' on' : '') + (l.visible ? '' : ' hid');
+      row.innerHTML = `<button type="button" class="eye" data-eye="${k}" aria-label="${l.visible ? 'Hide' : 'Show'} ${l.name}" aria-pressed="${l.visible}">${EYE}</button><button type="button" class="pick" data-layer="${k}"><canvas></canvas><span></span></button>`;
+      $('span', row).textContent = l.name;
+      return row;
+    }).reverse()); // the top layer at the top
+    const f = $('#detail .lname');
+    if (f && f !== document.activeElement) f.value = doc.layer.name;
+    const off = { add: full, copy: full, drop: n < 2, up: i === n - 1, down: i === 0, merge: i === 0 };
+    $$('#detail [data-layers]').forEach((b) => b.classList.toggle('disabled', busy || off[b.dataset.layers]));
+  }
+  if (thumbsAt === doc.seq) return;
+  thumbsAt = doc.seq;
+  cancelAnimationFrame(thumbsRaf);
+  thumbsRaf = requestAnimationFrame(() => {
+    const k = Math.min(44 / doc.w, 30 / doc.h), w = Math.max(1, Math.round(doc.w * k)), h = Math.max(1, Math.round(doc.h * k));
+    $$('#detail .lyr-list [data-layer]').forEach((b) => {
+      const c = $('canvas', b), l = doc.layers[+b.dataset.layer];
+      if (!l) return;
+      c.width = w * DPR; c.height = h * DPR; c.style.width = w + 'px'; c.style.height = h + 'px';
+      const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(l.canvas, 0, 0, c.width, c.height);
+    });
+  });
+}
+function layerAct(a) {
+  if (!idle()) return;
+  if ((a === 'add' || a === 'copy') && doc.layers.length >= doc.mostLayers) { flash(`${doc.mostLayers} layers is the most a picture this size can have`); return; }
+  ({ add: () => doc.newLayer(), copy: () => doc.duplicateLayer(), drop: () => doc.deleteLayer(), up: () => doc.moveLayer(1), down: () => doc.moveLayer(-1), merge: () => doc.mergeDown() })[a]();
+}
+// the layer's name: Enter or tapping away renames it, Escape doesn't
+$('#panel').addEventListener('focusin', (e) => {
+  const f = e.target;
+  if (!f.matches('.lname')) return;
+  const i = doc.active, was = f.value;
+  f.select();
+  const key = (ev) => { if (ev.key === 'Escape') f.value = was; if (ev.key === 'Escape' || ev.key === 'Enter') f.blur(); };
+  f.addEventListener('keydown', key);
+  f.addEventListener('blur', () => {
+    f.removeEventListener('keydown', key);
+    const name = f.value.trim();
+    if (name && name !== was && doc.layers[i]) doc.name(i, name); else f.value = doc.layer.name;
+  }, { once: true });
+});
+
 function act(a) {
   switch (a) {
     case 'undo': undo(); break;
@@ -1725,6 +1816,7 @@ function act(a) {
     case 'new': settle().then((ok) => ok && newPicture()); break;
     case 'open': showList('open'); break;
     case 'pictures': showList('pictures'); break;
+    case 'layers': state.layersOn = !state.layersOn; listing = ''; save(); renderPanel(); break;
     case 'duplicate': duplicateChosen(); break;
     case 'delete': deleteChosen(); break;
     case 'save': saveRevision(); break;

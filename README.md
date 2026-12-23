@@ -13,7 +13,12 @@ Run locally: `python3 -m http.server 8765`, then open http://localhost:8765
 - **Red** block = active choice · **green** = value (drag sideways to scrub, tap ‹ › to step) · **blue** = special / opens something
 - With the palette up, touching the picture picks its colour
 - Palette: tap a swatch to take it, hold to store; paint in the mix area, tap it to pick. The mixing brush is the picture's brush, eraser included (wash and restore paint instead)
-- Files are a straight list of revisions: `save` appends one, whichever revision you changed. Drag `Revision x of y` to scrub through them on the artboard; a scrub is one undo step, so unsaved changes can be got back
+- Files are a straight list of revisions: `save` appends one, whichever revision you changed. Drag `Rev x of y` to scrub through them on the artboard; a scrub is one undo step, so unsaved changes can be got back
+- `layers` (Picture tab) shows the picture's layers in place of its details: tap one to paint on it, the eye to hide or
+  show it; name it, set its opacity, and add, copy, delete, move up or down, or merge it into the one below. Every change
+  to the layers can be undone. Brushes, smudge and pigment work on the chosen layer; picking a colour from the picture
+  takes it as seen. A hidden layer can't be painted on. How many layers there can be depends on the picture's size: 7 at
+  an iPad's screen size, 2 for a 12-megapixel photo
 - Rename a picture by editing its name in the Picture tab. `open` lists files to open; `pictures` lists them to rename, duplicate (with their history) or delete
 - Unsaved changes are kept as a draft in the browser and come back after a reload or a dropped tab. Undo and redo come back
   too, for the last picture you changed (its newest 80 MB of steps), and so does the colour stack

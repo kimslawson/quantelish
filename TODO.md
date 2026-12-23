@@ -12,6 +12,8 @@
     To decide: preview the palette (and picture?) as each type sees it, warn when two colours look alike, or both.
   - **Stored palettes:** named sets of separate colours, kept to use again.
     To decide: whether each colour can have a name too.
+- **More for layers:** blend modes (multiply, screen…), locking a layer, dragging to reorder, and moving or
+  transforming a layer's contents.
 - **Two tabs at once.** Drafts are kept per file, and there's only one for pictures that have never been saved. Two tabs
   working on the same one overwrite each other's draft.
 - **Trim old revisions.** Every revision is a full picture. Show how much space files use, and allow thinning them out.

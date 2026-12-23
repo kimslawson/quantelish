@@ -169,6 +169,64 @@ const tests = {
     await tab(p, 'picture'); await act(p, 'new'); await answer(p, 'alt'); await p.until('!quantelish.file'); await sleep(300); assert.deepEqual(await kept(), { steps: 0 });
   },
 
+  async 'layers: every change undoes, and lasts through saving and reopening'(p) {
+    await p.run('quantelish.doc.reset(800, 500)'); // small, so every layer can be kept at every step to compare
+    // the layers, and each one's pixels: canvases may round see-through pixels a level differently from one read to the next
+    const snap = () => p.run(`(() => { const d = quantelish.doc; (window.ls ??= []).push({ desc: JSON.stringify(d.describe()), px: d.layers.map((l) => l.ctx.getImageData(0, 0, d.w, d.h).data) }); return ls.length - 1; })()`);
+    const differ = (i) => p.run(`(() => { const d = quantelish.doc, s = ls[${i}], now = JSON.stringify(d.describe()); if (now !== s.desc) return now + ' instead of ' + s.desc;
+      for (let k = 0; k < d.layers.length; k++) { const a = d.layers[k].ctx.getImageData(0, 0, d.w, d.h).data, b = s.px[k]; let n = 0; for (let j = 0; j < a.length; j++) if (Math.abs(a[j] - b[j]) > 2) n++; if (n) return 'layer ' + k + ': ' + n + ' values differ'; } return ''; })()`);
+    const same = async (i, what) => assert.equal(await differ(i), '', what);
+    // the few compared after a reload go out of the page and back
+    const carried = new Map(), carry = async (...is) => { for (const i of is) carried.set(i, await p.run(`(() => { const s = ls[${i}], b64 = (a) => { let t = ''; for (let k = 0; k < a.length; k += 32768) t += String.fromCharCode(...a.subarray(k, k + 32768)); return btoa(t); }; return { desc: s.desc, px: s.px.map(b64) }; })()`)); };
+    const bring = async () => { for (const [i, s] of carried) await p.run(`((i, s) => { (window.ls ??= [])[i] = { desc: s.desc, px: s.px.map((t) => Uint8ClampedArray.from(atob(t), (c) => c.charCodeAt(0))) }; })(${i}, ${JSON.stringify(s)})`); };
+    const L = (a) => p.click(`[data-layers="${a}"]`), step = (w) => p.run(`quantelish.doc.${w}()`), count = () => p.run('quantelish.doc.layers.length');
+    const flat = () => p.run(`[...quantelish.doc.flatten().getContext('2d').getImageData(400, 150, 1, 1).data].join()`);
+    await tab(p, 'picture'); await act(p, 'layers');
+    assert.ok(await p.run(`!document.querySelector('.thumb') && !!document.querySelector('.lyr-list')`), 'the layers take the place of the details');
+    assert.deepEqual(await p.run(`[...document.querySelectorAll('[data-val="revision"] .lab, [data-val="revision"] .num')].map((e) => e.textContent)`), ['Rev', 'none']);
+    const seen = [await snap()], did = async (what) => { assert.notEqual(await differ(seen.at(-1)), '', what + ' changed something'); seen.push(await snap()); };
+    await stroke(p, 'paint', BLUE, [[100, 150], [700, 150]]); await did('a stroke');
+    await L('add'); await did('new'); await stroke(p, 'paint', YELLOW, [[100, 120], [700, 260]], { pigment: true }); await did('a stroke on it');
+    assert.deepEqual(await p.run('[...quantelish.doc.layers[0].ctx.getImageData(400, 150, 1, 1).data]'), [40, 72, 200, 255], 'the first layer is untouched underneath');
+    await L('copy'); await did('copy');
+    await stroke(p, 'smudge', YELLOW, [[200, 150], [450, 300]], { size: 90 }); await did('smudge on the copy');
+    await L('down'); await did('down'); await L('up'); await did('up');
+    await p.click('.lname'); await p.type('Sun', 'Enter'); await did('rename');
+    await p.click('[data-eye="0"]'); await did('hide');
+    await p.drag(...await p.run(`(() => { const b = document.querySelector('[data-val="layeropacity"]').getBoundingClientRect(); return [[b.left + b.width * 0.8, b.top + 15], [b.left + b.width * 0.75, b.top + 15], [b.left + b.width * 0.3, b.top + 15]]; })()`)); await did('opacity');
+    assert.equal(await p.run('quantelish.doc.undoStack.length'), seen.length - 1, 'an opacity drag is one step');
+    await L('merge'); await did('merge'); await L('drop'); await did('delete');
+    for (let i = seen.length - 2; i >= 0; i--) { await step('undo'); await same(seen[i], `undo to ${i}`); }
+    for (let i = 1; i < seen.length; i++) { await step('redo'); await same(seen[i], `redo to ${i}`); }
+    // back to three layers, one hidden and one faint, and saved
+    for (let i = 0; i < 2; i++) await step('undo');
+    const three = seen.at(-3), looks = await flat();
+    await save(p); assert.equal(await p.run(`new Promise((r) => { indexedDB.open('quantelish').onsuccess = (e) => { e.target.result.transaction('revs').objectStore('revs').get([quantelish.file.id, 1]).onsuccess = (g) => r(g.target.result.layers?.length); }; })`), 3, 'kept as layers');
+    assert.equal(await p.run(`document.querySelector('[data-val="revision"] .num').textContent`), '1 of 1');
+    const back = async () => { await carry(three, seen.at(-4), ...(drafted === undefined ? [] : [drafted])); await p.open(); await p.until('!quantelish.busy && quantelish.file'); await bring(); };
+    let drafted;
+    await back(); await same(three, 'reopened, just the same'); assert.equal(await flat(), looks, 'and looks the same');
+    await step('undo'); await same(seen.at(-4), 'and its history too');
+    // unsaved layer changes come back as a draft, history and all
+    await step('redo'); await tab(p, 'picture'); await L('add'); await stroke(p, 'paint', BLUE, [[100, 400], [700, 400]]); drafted = await snap();
+    await sleep(1600); await back(); await same(drafted, 'the draft'); await step('undo'); await step('undo'); await same(three, 'undone');
+    // a trip through the revisions puts all the layers back
+    await step('redo'); await step('redo'); await save(p); await tab(p, 'picture');
+    await p.click('[data-val="revision"]', 0.06); await p.until('quantelish.doc.meta.rev === 1 && !quantelish.busy'); await same(three, 'revision 1');
+    await step('undo'); await same(drafted, 'undo the trip');
+    // the restore brush works layer by layer, from the same layer in the revision
+    await p.run('quantelish.doc.choose(0)'); await p.run('quantelish.doc.show(0, true)');
+    await stroke(p, 'eraser', BLUE, [[100, 150], [700, 150]], { size: 90 }); assert.equal((await pixel(p, 400, 150))[3], 0);
+    await stroke(p, 'restore', BLUE, [[100, 150], [700, 150]], { size: 90 }); assert.deepEqual(await pixel(p, 400, 150), [40, 72, 200, 255], 'restored');
+    // an eraser on an upper layer shows, as it goes, what it will leave
+    await p.run('quantelish.doc.choose(1)'); await p.run(`(() => { const d = quantelish.doc; d.beginStroke({ tool: 'eraser', size: 80, softness: 0.3, opacity: 0.7, colour: { r: 0, g: 0, b: 0 } }, { x: 300, y: 100, pressure: 1 }); d.strokeTo({ x: 330, y: 300, pressure: 1 }); d.flush(); })()`);
+    const shown = await p.run(`[...document.querySelector('#stage .s-view').getContext('2d').getImageData(312, 190, 1, 1).data]`);
+    await p.run('quantelish.doc.endStroke()'); (await p.run(`[...quantelish.doc.bctx.getImageData(312, 190, 1, 1).data]`)).forEach((v, k) => near(v, shown[k], 2, 'as shown'));
+    // a hidden layer can't be painted on; and there's a most layers there can be
+    await p.run('quantelish.doc.show(1, false)'); const before = await snap(); await p.drag([500, 400], [700, 500]); await same(before, 'nothing painted on the hidden layer');
+    const most = await p.run('quantelish.doc.mostLayers'); for (let i = await count(); i < most + 1; i++) await L('add'); assert.equal(await count(), most);
+  },
+
   async 'files: name, rename, duplicate, delete'(p) {
     await tab(p, 'picture');
     await p.click('.fname'); await p.type('Boats', 'Enter');
@@ -538,7 +596,7 @@ const tests = {
 
   async 'the brush preview follows the zoom'(p) {
     await set(p, { tool: 'paint', size: 60 }); await tab(p, 'paint');
-    const inked = async () => { await sleep(400); return p.run(`(() => { const c = document.querySelector('#detail .preview .s-base'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 180 && d[i + 1] < 90 && d[i + 3] > 200) n++; return n; })()`); };
+    const inked = async () => { await sleep(400); return p.run(`(() => { const c = document.querySelector('#detail .preview .s-layer'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 180 && d[i + 1] < 90 && d[i + 3] > 200) n++; return n; })()`); };
     const full = await inked(), key = (k) => p.cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: k });
     await key('-'); await key('-'); assert.equal(await value(p, 'zoom'), '50%');
     near((await inked()) / full, 0.5, 0.15, 'half the zoom, half the width, from the keyboard');

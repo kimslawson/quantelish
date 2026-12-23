@@ -1,11 +1,15 @@
 // Versioned files, kept in the browser (IndexedDB).
 //
 //   files: { id, name, w, h, count, modified }
-//   revs:  [id, n] → PNG bytes, n = 1 … count; 'mix' → the mixing area; 'well' → the image
+//   revs:  [id, n] → the picture, n = 1 … count; 'mix' → the mixing area; 'well' → the image
 //          colours are picked from;
 //          ['draft', id or 'new'] → unsaved changes to that file, or to a picture never saved;
 //          ['undo', 'list'] → what the undo history belongs to, and the order of its steps;
 //          ['undo', n] → one step of it
+//
+// A picture is PNG bytes if it's one plain layer, or else { layers: [{ id, name, visible,
+// opacity, data }], active }, each layer's data PNG bytes. Here it comes and goes as
+// { layers: [{ …, blob }], active }.
 //
 // Saving always appends: revisions are never rewritten, and there are no branches.
 // Where IndexedDB isn't available, files live in memory and last until the page closes.
@@ -54,7 +58,19 @@ export const getFile = async (id) => ((await opening) ? read('files', id) : mem.
 export async function getRevision(id, n) {
   const data = (await opening) ? await read('revs', [id, n]) : mem.revs.get(`${id}/${n}`);
   if (!data) throw new Error(`no revision ${n}`);
-  return new Blob([data], { type: 'image/png' });
+  return unstored(data);
+}
+const png = (data) => new Blob([data], { type: 'image/png' });
+export const PLAIN = { id: 'L1', name: 'Layer 1', visible: true, opacity: 1 }; // what a picture of PNG bytes has
+function unstored(data) {
+  if (data instanceof ArrayBuffer) return { layers: [{ ...PLAIN, blob: png(data) }], active: PLAIN.id };
+  return { ...data, layers: data.layers.map(({ data: d, ...l }) => ({ ...l, blob: png(d) })) };
+}
+// bytes, not Blobs: older iPads lose stored Blobs
+async function storable({ layers, active }) {
+  const [only] = layers;
+  if (layers.length === 1 && only.id === PLAIN.id && only.name === PLAIN.name && only.visible && only.opacity === 1) return only.blob.arrayBuffer();
+  return { active, layers: await Promise.all(layers.map(async ({ blob, ...l }) => ({ ...l, data: await blob.arrayBuffer() }))) };
 }
 
 // The mixing area, kept between visits. It has no history.
@@ -73,12 +89,14 @@ async function saveOne(key, blob) {
   await tx('readwrite', (_, revs) => { data ? revs.put(data, key) : revs.delete(key); });
 }
 
-// Drafts: { rev, name, w, h, data }, the picture with its unsaved changes as PNG bytes, and
-// the revision they were made to. There's at most one per file.
+// Drafts: { rev, name, w, h, stamp, data }, the picture with its unsaved changes, and the
+// revision they were made to. There's at most one per file.
 const draftKey = (id) => ['draft', id ?? 'new'];
 export async function loadDraft(id) {
   const d = (await opening) ? await read('revs', draftKey(id)) : null;
-  return d ? { ...d, blob: new Blob([d.data], { type: 'image/png' }) } : null;
+  if (!d) return null;
+  const { data, ...about } = d;
+  return { ...about, picture: unstored(data) };
 }
 export async function dropDraft(id) {
   if (await opening) await tx('readwrite', (_, revs) => { revs.delete(draftKey(id)); revs.delete(UNDO_LIST); revs.delete(UNDO_STEPS()); });
@@ -92,7 +110,7 @@ export async function dropDraft(id) {
 const UNDO_LIST = ['undo', 'list'], UNDO_STEPS = () => IDBKeyRange.bound(['undo', 0], ['undo', Infinity]);
 export async function saveWork(id, draft, list, steps) {
   if (!(await opening)) return;
-  const { blob, ...about } = draft || {}, data = draft && await blob.arrayBuffer(), packed = await Promise.all(steps.map(pack));
+  const { picture, ...about } = draft || {}, data = draft && await storable(picture), packed = await Promise.all(steps.map(pack));
   await tx('readwrite', (_, revs) => {
     if (draft) revs.put({ ...about, data }, draftKey(id)); else revs.delete(draftKey(id));
     revs.put(list, UNDO_LIST);
@@ -109,33 +127,44 @@ export async function loadUndoSteps({ undo, redo }) {
   const whole = (ns) => Promise.all(ns.slice(ns.findLastIndex((n) => !found.has(n)) + 1).map((n) => unpack(n, found.get(n))));
   return { undo: await whole(undo), redo: await whole(redo) };
 }
-// A step's squares are one colour, kept as a number, or pixels: those are run together and squeezed.
-async function pack({ tiles, px, bytes, meta }) {
-  const full = px.filter((p) => typeof p !== 'number');
+// A step's squares are one colour, kept as a number, or pixels: those are run together and
+// squeezed. A step may hold several sets of squares (see Surface.record); `flat` and `sizes`
+// list all of them in the order they're met.
+function squares(e, each) {
+  if (e.group) e.group.forEach((s) => squares(s, each));
+  else if (e.layers) Object.values(e.content).forEach(each);
+  else each(e);
+}
+async function pack({ n, ...step }) {
+  const sets = []; squares(step, (s) => sets.push(s));
+  const px = sets.flatMap((s) => s.px), full = px.filter((p) => typeof p !== 'number');
+  const shape = (e) => (e.group ? { ...e, group: e.group.map(shape) } : e.layers ? { ...e, content: Object.fromEntries(Object.entries(e.content).map(([k, c]) => [k, { tiles: c.tiles, bytes: c.bytes }])) } : (({ px: _, ...rest }) => rest)(e));
   const joined = () => {
     const all = new Uint32Array(full.reduce((n, p) => n + p.length, 0));
     let at = 0;
     for (const p of full) { all.set(p, at); at += p.length; }
     return all.buffer;
   };
-  const about = { tiles, flat: px.map((p) => (typeof p === 'number' ? p : null)), sizes: full.map((p) => p.length), bytes, meta };
+  const about = { step: shape(step), flat: px.map((p) => (typeof p === 'number' ? p : null)), sizes: full.map((p) => p.length) };
   if (!full.length) return { ...about, data: null };
   try { return { ...about, data: await inWorker({ raw: joined() }), squeezed: true }; }
   catch { return { ...about, data: joined() }; } // an older browser: as it is. (The worker kept the first copy)
 }
-async function unpack(n, { tiles, flat, sizes, bytes, meta, data, squeezed }) {
+async function unpack(n, { step, flat, sizes, data, squeezed, ...old }) {
   if (squeezed) data = await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
-  let at = 0, i = 0;
+  let at = 0, i = 0, k = 0;
   // each square gets its own memory, so that dropping one step frees it
   const px = flat.map((f) => { if (f !== null) return f; const size = sizes[i++], p = new Uint32Array(data, at * 4, size).slice(); at += size; return p; });
-  return { n, tiles, px, bytes, meta };
+  step ||= { tiles: old.tiles, bytes: old.bytes, meta: old.meta, layer: PLAIN.id }; // kept before there were layers
+  squares(step, (s) => { s.px = px.slice(k, (k += s.tiles.length)); });
+  return { ...step, n };
 }
 
 // Append a revision (creating the file if it's new) and return the updated file record.
 // The number is worked out inside the transaction, so two open tabs can't overwrite each other.
-export async function addRevision({ id, name, w, h }, blob) {
+export async function addRevision({ id, name, w, h }, picture) {
   const draft = draftKey(id);
-  const data = await blob.arrayBuffer(); // bytes, not a Blob: older iPads lose stored Blobs
+  const data = await storable(picture);
   id ??= Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const next = (old) => ({ name, w, h, ...old, id, count: (old?.count || 0) + 1, modified: Date.now() });
   if (!(await opening)) {

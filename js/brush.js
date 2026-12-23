@@ -116,6 +116,15 @@ const CELLS = 240;     // and keeps this many at hand, about 50 MB at most
 const UNDO = 64;       // undo keeps only the squares of this size that a change touched
 
 const PAPER = { r: 255, g: 255, b: 255 };
+// Bytes of layers a picture may have, which decides how many: 7 at an iPad's screen size, 2 for
+// a 12-megapixel photo. Each also has a copy kept for the restore brush, and iPads limit how
+// much all the canvases together may take.
+const LAYER_MEMORY = 100e6;
+
+// A layer is a canvas of its own, with a name, whether it shows, and how strongly. Ids last as
+// long as the layer, through saves and reopening, so undo steps and the restore brush can find it.
+let made = 0;
+const layerId = () => 'L' + Date.now().toString(36) + (made++).toString(36);
 
 const lum = (r, g, b) => 0.3 * r + 0.59 * g + 0.11 * b;
 
@@ -125,20 +134,117 @@ export class Surface {
     this.history = opts.history !== false;
     this.useGpu = true; // smudge on the graphics chip where there is one
     this.budget = opts.budget || 160e6; // bytes of undo data; the oldest steps go when it's full
-    this.base = mkCanvas(this.w, this.h);
+    this.container = container;
     this.stroke = mkCanvas(this.w, this.h);
     this.overlay = mkCanvas(1, 1); // full size once it's needed; see octx
-    this.base.className = 's-base'; this.stroke.className = 's-stroke'; this.overlay.className = 's-overlay';
-    if (container) container.append(this.base, this.stroke, this.overlay);
-    this.bctx = this.base.getContext('2d');
+    this.stroke.className = 's-stroke'; this.overlay.className = 's-overlay';
     this.sctx = this.stroke.getContext('2d');
+    this.layers = [this.makeLayer({ id: 'L1', name: 'Layer 1' })]; this.active = 0; // as a picture of one plain layer is stored
+    this.arrange();
     this.undoStack = []; this.redoStack = [];
-    this.store = null; // what the restore brush paints back; empty means bare paper
+    this.stores = new Map(); // what the restore brush paints back, by layer; none means bare paper
     // which saved revision the picture is based on (0 = none), and whether it's been changed
     // since. Undo and redo carry this along with the pixels.
     this.meta = { rev: 0, dirty: false };
     this.seq = 0; // counts every change
     this.onchange = null;
+  }
+
+  // ----- layers -----
+  // The brushes always work on `base`: the chosen layer.
+  get layer() { return this.layers[this.active]; }
+  get base() { return this.layer.canvas; }
+  get bctx() { return this.layer.ctx; }
+  get store() { return this.stores.get(this.layer.id) || null; }
+  set store(c) { if (c) this.stores.set(this.layer.id, c); else this.stores.delete(this.layer.id); }
+  get mostLayers() { return clamp(Math.floor(LAYER_MEMORY / (this.w * this.h * 4)), 2, 16); }
+  makeLayer({ id = layerId(), name = `Layer ${this.layers?.length + 1 || 1}`, visible = true, opacity = 1 } = {}, canvas) {
+    const c = canvas || mkCanvas(this.w, this.h);
+    c.className = 's-layer';
+    return { id, name, visible, opacity, canvas: c, ctx: c.getContext('2d') };
+  }
+  // Stack the canvases in order, the stroke layer just above the chosen one.
+  arrange() {
+    if (!this.container) return;
+    const els = [];
+    this.layers.forEach((l, i) => {
+      l.canvas.style.opacity = l.opacity; l.canvas.style.visibility = l.visible ? '' : 'hidden';
+      els.push(l.canvas);
+      if (i === this.active) { if (this._view) els.push(this._view); els.push(this.stroke); }
+    });
+    els.push(this.overlay);
+    for (const c of [...this.container.querySelectorAll(':scope > canvas')]) if (!els.includes(c)) c.remove();
+    this.container.prepend(...els);
+  }
+  describe() { return { layers: this.layers.map(({ id, name, visible, opacity }) => ({ id, name, visible, opacity })), active: this.layer.id }; }
+  // Choosing a layer isn't a change to the picture; showing, hiding and naming one are.
+  choose(i) { this.active = clamp(i, 0, this.layers.length - 1); this.arrange(); this.onchange?.(); }
+  name(i, name) { const was = this.describe(); this.layers[i].name = name; this.record({ ...was, content: {} }); }
+  show(i, visible) { const was = this.describe(); this.layers[i].visible = visible; this.arrange(); this.record({ ...was, content: {} }); }
+  // Opacity can be dragged: it's one step from where the drag began.
+  fade(i, opacity, from) {
+    const was = from || this.describe();
+    this.layers[i].opacity = clamp(opacity, 0, 1); this.arrange();
+    if (from) this.record({ ...was, content: {} }); else { this.seq++; this.onchange?.(); }
+    return was;
+  }
+  // Changes to which layers there are are steps, holding what's needed to undo them.
+  newLayer() { this.change(() => this.layers.splice(this.active + 1, 0, this.makeLayer())); this.choose(this.active + 1); return true; }
+  duplicateLayer() {
+    this.change(() => {
+      const l = this.layer, copy = this.makeLayer({ name: `${l.name} copy`, visible: l.visible, opacity: l.opacity });
+      copy.ctx.drawImage(l.canvas, 0, 0);
+      this.layers.splice(this.active + 1, 0, copy);
+    });
+    this.choose(this.active + 1);
+    return true;
+  }
+  deleteLayer() {
+    if (this.layers.length < 2) return false;
+    return this.change(() => { this.layers.splice(this.active, 1); this.active = Math.max(0, this.active - 1); });
+  }
+  moveLayer(dir) {
+    const i = this.active, j = i + dir;
+    if (j < 0 || j >= this.layers.length) return false;
+    return this.change(() => { [this.layers[i], this.layers[j]] = [this.layers[j], this.layers[i]]; this.active = j; });
+  }
+  // Paint the chosen layer onto the one below, as it looks, and lose it.
+  mergeDown() {
+    const i = this.active;
+    if (i < 1) return false;
+    const up = this.layer, down = this.layers[i - 1], all = this.allTiles();
+    const pixels = { ...this.grab(down.ctx, all), layer: down.id };
+    if (up.visible) { down.ctx.save(); down.ctx.globalAlpha = up.opacity; down.ctx.drawImage(up.canvas, 0, 0); down.ctx.restore(); }
+    const was = this.describe(), content = { [up.id]: this.grab(up.ctx, all) };
+    this.layers.splice(i, 1); this.active = i - 1;
+    this.arrange();
+    this.record({ group: [{ ...was, content }, pixels] });
+    return true;
+  }
+  change(fn) {
+    const was = this.describe(), held = new Map(this.layers.map((l) => [l.id, l]));
+    fn();
+    const now = new Set(this.layers.map((l) => l.id)), content = {};
+    for (const [id, l] of held) if (!now.has(id)) content[id] = this.grab(l.ctx, this.allTiles());
+    this.arrange();
+    this.record({ ...was, content });
+    return true;
+  }
+  allTiles() { return Array.from({ length: Math.ceil(this.w / UNDO) * Math.ceil(this.h / UNDO) }, (_, i) => i); }
+  // Put the layers as a step describes them, and return the step that puts them back.
+  // `content` holds the pixels of layers to recreate or overwrite.
+  arrangeAs({ layers, active, content }) {
+    const back = { ...this.describe(), content: {} }, held = new Map(this.layers.map((l) => [l.id, l])), want = new Set(layers.map((l) => l.id));
+    for (const l of this.layers) if (!want.has(l.id) || content[l.id]) back.content[l.id] = this.grab(l.ctx, this.allTiles());
+    this.layers = layers.map((p) => {
+      let l = held.get(p.id);
+      if (!l) l = this.makeLayer(p); else Object.assign(l, { name: p.name, visible: p.visible, opacity: p.opacity });
+      if (content[p.id]) { l.ctx.clearRect(0, 0, this.w, this.h); this.putBack(content[p.id], l.ctx); }
+      return l;
+    });
+    this.active = Math.max(0, this.layers.findIndex((l) => l.id === active));
+    this.arrange();
+    return back;
   }
 
   // ----- helpers -----
@@ -161,20 +267,43 @@ export class Surface {
     if (!this.store) this.store = mkCanvas(this.w, this.h);
     return this.store;
   }
-  copy() {
+  copy() { return this.copyOf(this.layer); }
+  copyOf(l) {
     const c = mkCanvas(this.w, this.h);
-    c.getContext('2d').drawImage(this.base, 0, 0);
+    c.getContext('2d').drawImage(l.canvas, 0, 0);
     return c;
   }
-  // Put up a saved picture without touching the undo history.
-  show(img) { this.wipe(); this.bctx.drawImage(img, 0, 0); }
-  // The picture as seen: paint on white paper.
-  flatten() {
-    const c = mkCanvas(this.w, this.h), g = c.getContext('2d');
-    g.fillStyle = '#fff'; g.fillRect(0, 0, this.w, this.h);
-    g.drawImage(this.base, 0, 0);
+  // Put up a saved picture, { layers: [{ id, name, visible, opacity, image }], active }, without
+  // touching the undo history. `fresh` leaves the canvases there now alone, for whoever holds them.
+  load({ layers, active }, fresh = false) {
+    const old = fresh ? [] : this.layers;
+    this.layers = layers.map((p, i) => {
+      const l = this.makeLayer(p, old[i]?.canvas);
+      l.ctx.clearRect(0, 0, this.w, this.h);
+      if (p.image) l.ctx.drawImage(p.image, 0, 0);
+      return l;
+    });
+    this.active = Math.max(0, this.layers.findIndex((l) => l.id === active));
+    this.arrange();
+  }
+  // The layers as they are, to be put back with `restoreHeld` or made into one step with `replaced`
+  hold() { return { layers: this.layers, active: this.active }; }
+  restoreHeld(h) { this.layers = h.layers; this.active = h.active; this.arrange(); }
+  replaced(h, meta) {
+    const all = this.allTiles(), content = {};
+    for (const l of h.layers) content[l.id] = this.grab(l.ctx, all);
+    this.record({ layers: h.layers.map(({ id, name, visible, opacity }) => ({ id, name, visible, opacity })), active: h.layers[h.active].id, content }, meta);
+  }
+  // The picture as seen, on white paper or, with `bare`, on nothing; drawn onto g if given.
+  composite(bare = false, g = null, w = this.w, h = this.h) {
+    const c = g ? null : mkCanvas(w, h);
+    g ||= c.getContext('2d');
+    if (!bare) { g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); }
+    for (const l of this.layers) if (l.visible && l.opacity > 0) { g.globalAlpha = l.opacity; g.drawImage(l.canvas, 0, 0, w, h); }
+    g.globalAlpha = 1;
     return c;
   }
+  flatten() { return this.composite(); }
   // Whole-pixel rectangle inside the picture, or null.
   clip([x0, y0, x1, y1]) {
     const x = clamp(Math.floor(x0), 0, this.w), y = clamp(Math.floor(y0), 0, this.h);
@@ -199,6 +328,7 @@ export class Surface {
       for (let tx = (r.x / UNDO) | 0; tx * UNDO < r.x + r.w; tx++) this.touched.add(ty * cols + tx);
   }
   grab(ctx, tiles) {
+    if (!tiles.length) return { tiles, px: [], bytes: 0 };
     const cols = Math.ceil(this.w / UNDO), at = tiles.map((t) => [(t % cols) * UNDO, Math.floor(t / cols) * UNDO]);
     const x0 = Math.min(...at.map((p) => p[0])), y0 = Math.min(...at.map((p) => p[1]));
     const x1 = Math.min(this.w, Math.max(...at.map((p) => p[0])) + UNDO), y1 = Math.min(this.h, Math.max(...at.map((p) => p[1])) + UNDO);
@@ -218,23 +348,30 @@ export class Surface {
     });
     return { tiles, px, bytes };
   }
-  putBack({ tiles, px }) {
+  putBack({ tiles, px }, g = this.bctx) {
     const cols = Math.ceil(this.w / UNDO);
     tiles.forEach((t, i) => {
       const x = (t % cols) * UNDO, y = Math.floor(t / cols) * UNDO, w = Math.min(UNDO, this.w - x), h = Math.min(UNDO, this.h - y);
-      if (px[i] === 0) { this.bctx.clearRect(x, y, w, h); return; }
+      if (px[i] === 0) { g.clearRect(x, y, w, h); return; }
       const data = typeof px[i] === 'number' ? new Uint32Array(w * h).fill(px[i]) : px[i];
-      this.bctx.putImageData(new ImageData(new Uint8ClampedArray(data.buffer), w, h), x, y);
+      g.putImageData(new ImageData(new Uint8ClampedArray(data.buffer), w, h), x, y);
     });
   }
   // bytes held by undo and redo together
   get undoBytes() { return [...this.undoStack, ...this.redoStack].reduce((n, e) => n + e.bytes, 0); }
 
+  // the colour as seen there, all layers together
   pick(x, y, rad = 1) {
     x = Math.round(x); y = Math.round(y);
     const x0 = clamp(x - rad, 0, this.w - 1), y0 = clamp(y - rad, 0, this.h - 1);
-    const x1 = clamp(x + rad, 0, this.w - 1), y1 = clamp(y + rad, 0, this.h - 1);
-    const d = this.bctx.getImageData(x0, y0, x1 - x0 + 1, y1 - y0 + 1).data;
+    const x1 = clamp(x + rad, 0, this.w - 1), y1 = clamp(y + rad, 0, this.h - 1), w = x1 - x0 + 1, h = y1 - y0 + 1;
+    let d;
+    if (this.layers.length === 1) d = this.bctx.getImageData(x0, y0, w, h).data;
+    else {
+      const g = mkCanvas(w, h).getContext('2d');
+      for (const l of this.layers) if (l.visible) { g.globalAlpha = l.opacity; g.drawImage(l.canvas, x0, y0, w, h, 0, 0, w, h); }
+      d = g.getImageData(0, 0, w, h).data;
+    }
     let r = 0, g = 0, b = 0, n = 0;
     for (let i = 0; i < d.length; i += 4) {
       const a = d[i + 3] / 255, p = 255 * (1 - a);
@@ -278,8 +415,18 @@ export class Surface {
     } else if (tool === 'smudge') this.startSmudge(p);
     else this.tip = tint(roundTip(brush.softness), col);
 
-    if (this.layered) {
-      this.stroke.style.opacity = brush.opacity;
+    // On a layer with others below it, taking paint away is shown as it will be: what's below
+    // shows through. On the bottom layer that's white paper, which the stroke layer can show.
+    this.cut = this.layered && this.active > 0 && ['eraser', 'restore', 'wash'].includes(tool);
+    if (this.cut) {
+      const v = (this._view ||= Object.assign(mkCanvas(this.w, this.h), { className: 's-view' }));
+      if (v.width !== this.w || v.height !== this.h) { v.width = this.w; v.height = this.h; }
+      v.getContext('2d').clearRect(0, 0, this.w, this.h); v.getContext('2d').drawImage(this.base, 0, 0);
+      v.style.opacity = this.layer.opacity; v.style.display = '';
+      this.arrange(); // puts the view in, just above the layer, which hides till it's done
+      this.base.style.visibility = 'hidden'; this.stroke.style.visibility = 'hidden';
+    } else if (this.layered) {
+      this.stroke.style.opacity = brush.opacity * this.layer.opacity;
       this.stroke.style.mixBlendMode = tool === 'wash' ? 'color' : 'normal';
     }
     this.last = p; this.leftover = 0;
@@ -329,7 +476,7 @@ export class Surface {
       case 'restore': {
         const m = this.mask.getContext('2d');
         m.globalAlpha = a; m.drawImage(this.tip, x, y, d, d);
-        this.refreshRestore(x, y, d);
+        if (!this.cut) this.refreshRestore(x, y, d);
         break;
       }
       case 'chalk': {
@@ -368,7 +515,7 @@ export class Surface {
 
   // Show pending per-pixel work once per frame, however many pointer events arrive.
   schedule() {
-    if (this.raf || !(this.pig || this.b.tool === 'smudge')) return;
+    if (this.raf || !(this.pig || this.cut || this.b.tool === 'smudge')) return;
     this.raf = requestAnimationFrame(() => { this.raf = 0; this.flush(); });
   }
   flush() {
@@ -377,6 +524,7 @@ export class Surface {
     if (!r) return;
     this.dirty = [Infinity, Infinity, -Infinity, -Infinity];
     if (this.chip) this.chip.show(r);
+    else if (this.cut) this.showCut(r);
     else if (this.pig) this.mixCoverage(r);
     else if (this.b.tool === 'smudge') {
       this.ensure(r); // the rectangle's margin may touch tiles no dab has read yet
@@ -534,22 +682,32 @@ export class Surface {
     this.sctx.drawImage(t, r.x, r.y);
   }
   // Committing swaps paint for the stored paint, so restored paper is bare paper again.
-  commitRestore(r) {
-    const t = mkCanvas(r.w, r.h), k = t.getContext('2d'), g = this.bctx;
+  commitRestore(r, g = this.bctx) {
+    const t = mkCanvas(r.w, r.h), k = t.getContext('2d');
     k.drawImage(this.getStore(), -r.x, -r.y);
     k.globalCompositeOperation = 'destination-in';
     k.drawImage(this.mask, -r.x, -r.y);
     g.save();
+    g.beginPath(); g.rect(r.x, r.y, r.w, r.h); g.clip();
     g.globalAlpha = this.b.opacity;
     g.globalCompositeOperation = 'destination-out'; g.drawImage(this.mask, 0, 0);
     g.globalCompositeOperation = 'lighter'; g.drawImage(t, r.x, r.y);
     g.restore();
   }
+  // The chosen layer as it will be once the stroke is committed, for this rectangle.
+  showCut(r) {
+    const v = this._view.getContext('2d');
+    v.clearRect(r.x, r.y, r.w, r.h);
+    v.drawImage(this.base, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+    if (this.b.tool === 'restore') this.commitRestore(r, v);
+    else if (this.b.tool === 'wash') this.commitWash(r, v);
+    else { v.save(); v.globalAlpha = this.b.opacity; v.globalCompositeOperation = 'destination-out'; v.drawImage(this.stroke, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h); v.restore(); }
+  }
 
   // ----- wash -----
   // Give the paint the brush's hue and saturation, keeping its own lightness (the W3C
   // "color" blend, as previewed) and its coverage, so bare paper stays bare.
-  commitWash(r) {
+  commitWash(r, g = this.bctx) {
     const img = this.before.getContext('2d').getImageData(r.x, r.y, r.w, r.h), P = img.data;
     const S = this.sctx.getImageData(r.x, r.y, r.w, r.h).data;
     const { r: cr, g: cg, b: cb } = this.b.colour, cl = lum(cr, cg, cb);
@@ -565,7 +723,7 @@ export class Surface {
         P[i + k] += (v - P[i + k]) * s;
       }
     }
-    this.bctx.putImageData(img, r.x, r.y);
+    g.putImageData(img, r.x, r.y);
   }
 
   clearStroke() {
@@ -576,6 +734,7 @@ export class Surface {
 
   finish() {
     const r = this.clip(this.bbox);
+    if (this.cut) { this.cut = false; this.stroke.style.visibility = ''; this._view.style.display = 'none'; this.arrange(); } // arrange shows the layer again
     if (this.layered) this.clearStroke();
     if (this.pig && r) this.cov.clearRect(r.x, r.y, r.w, r.h);
     cancelAnimationFrame(this.raf); this.raf = 0;
@@ -642,23 +801,36 @@ export class Surface {
   commit(rect, meta = { ...this.meta, dirty: true }) {
     if (this.history) {
       if (rect) { this.touched = new Set(); this.touch(this.clip(rect)); }
-      if (this.touched.size) {
-        this.undoStack.push({ ...this.grab(this.before.getContext('2d'), [...this.touched]), meta: this.meta });
-        this.redoStack = [];
-        let bytes = this.undoBytes;
-        while (bytes > this.budget && this.undoStack.length > 1) bytes -= this.undoStack.shift().bytes;
-      }
+      if (this.touched.size) { this.record({ ...this.grab(this.before.getContext('2d'), [...this.touched]), layer: this.layer.id }, meta); return; }
     }
     this.meta = meta; this.seq++;
     this.onchange?.();
+  }
+  // Steps are the squares of one layer, a change to which layers there are, or a group of steps.
+  record(step, meta = { ...this.meta, dirty: true }) {
+    if (this.history) {
+      this.undoStack.push({ ...step, bytes: weigh(step), meta: this.meta });
+      this.redoStack = [];
+      let bytes = this.undoBytes;
+      while (bytes > this.budget && this.undoStack.length > 1) bytes -= this.undoStack.shift().bytes;
+    }
+    this.meta = meta; this.seq++;
+    this.onchange?.();
+  }
+  // Do a step, and return the one that undoes it.
+  apply(e) {
+    if (e.group) return { group: e.group.map((s) => this.apply(s)).reverse() };
+    if (e.layers) return this.arrangeAs(e);
+    const l = this.layers.find((x) => x.id === e.layer) || this.layer, back = { ...this.grab(l.ctx, e.tiles), layer: l.id };
+    this.putBack(e, l.ctx);
+    return back;
   }
 
   swap(from, to) {
     const e = from.pop();
     if (!e) return false;
-    const cur = this.grab(this.bctx, e.tiles);
-    this.putBack(e);
-    to.push({ ...cur, meta: this.meta });
+    const back = this.apply(e);
+    to.push({ ...back, bytes: weigh(back), meta: this.meta });
     this.meta = e.meta; this.seq++;
     this.onchange?.();
     return true;
@@ -675,9 +847,12 @@ export class Surface {
   // Start afresh on blank paper, with no history.
   reset(w, h) {
     this.w = Math.round(w); this.h = Math.round(h);
-    for (const c of [this.base, this.stroke]) { c.width = this.w; c.height = this.h; }
+    const c = this.layers[0].canvas;
+    c.width = this.w; c.height = this.h; this.stroke.width = this.w; this.stroke.height = this.h;
+    this.layers = [this.makeLayer({ id: 'L1', name: 'Layer 1' }, c)]; this.active = 0; this.arrange();
     this.overlay.width = this.overlay.height = 1;
-    this._before = this.mask = this.store = this.cov = this.px = null;
+    this._before = this._view = this.mask = this.cov = this.px = null;
+    this.stores = new Map();
     this.undoStack = []; this.redoStack = [];
     this.meta = { rev: 0, dirty: false }; this.seq++;
   }
@@ -687,4 +862,11 @@ export class Surface {
     this.reset(w, h);
     this.bctx.drawImage(old, 0, 0);
   }
+}
+
+// bytes a step holds
+function weigh(e) {
+  if (e.group) return e.group.reduce((n, s) => n + weigh(s), 0);
+  if (e.layers) return 200 + Object.values(e.content).reduce((n, c) => n + c.bytes, 0);
+  return e.bytes;
 }
